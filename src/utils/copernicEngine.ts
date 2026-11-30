@@ -7,6 +7,7 @@ export interface CopernicPreferences {
   language: 'fr-FR' | 'en-US' | 'es-ES' | 'de-DE';
   wakeGreeting: string;
   voiceName: string;
+  importedVoiceId: string;
   voiceRate: number;
   voicePitch: number;
   wakeWordEnabled: boolean;
@@ -17,10 +18,34 @@ export const DEFAULT_PREFERENCES: CopernicPreferences = {
   language: 'fr-FR',
   wakeGreeting: 'Welcome Sir',
   voiceName: '',
+  importedVoiceId: '',
   voiceRate: 1.05,
   voicePitch: 1.0,
   wakeWordEnabled: false,
 };
+
+export type GeminiPrebuiltVoice = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+
+export interface ImportedVoiceProfile {
+  id: string;
+  name: string;
+  filename: string;
+  mimeType: string;
+  importedAt: string;
+  stylePrompt: string;
+  prebuiltMatch: GeminiPrebuiltVoice;
+  suggestedPitch: number;
+  suggestedRate: number;
+}
+
+export function cleanGpuRendererName(rawRenderer: string): string {
+  const trimmed = rawRenderer.trim();
+  const angleMatch = trimmed.match(/^ANGLE\s*\((?:[^,]+,\s*)?([^,()]+(?:\([^)]*\))?)/i);
+  if (angleMatch && angleMatch[1]) {
+    return angleMatch[1].replace(/\s*Direct3D.*$/i, '').trim();
+  }
+  return trimmed || 'GPU Standard';
+}
 
 export interface CopernicAgent {
   id: string;

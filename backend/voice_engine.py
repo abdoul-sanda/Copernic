@@ -1,11 +1,16 @@
+import json
 import os
 import queue
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import pyttsx3
+
+VOICES_DIR = Path(__file__).resolve().parent / "data" / "voices"
+VOICES_INDEX = VOICES_DIR / "voices.json"
 
 
 class VoiceEngine:
@@ -15,11 +20,53 @@ class VoiceEngine:
         self.rate = 175
         self.volume = 1.0
         self.voice_id: Optional[str] = None
+        self.imported_voice_path: Optional[str] = None
+        VOICES_DIR.mkdir(parents=True, exist_ok=True)
         self._tts_queue: queue.Queue[str] = queue.Queue()
         self._listening = False
         self._stt_thread: Optional[threading.Thread] = None
         self._tts_thread = threading.Thread(target=self._tts_worker, daemon=True)
         self._tts_thread.start()
+
+    def list_imported_voices(self) -> List[Dict[str, Any]]:
+        if not VOICES_INDEX.exists():
+            return []
+        try:
+            return json.loads(VOICES_INDEX.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+
+    def import_voice(self, filename: str, raw_bytes: bytes, display_name: Optional[str] = None) -> Dict[str, Any]:
+        safe_name = Path(filename).name
+        dest = VOICES_DIR / safe_name
+        dest.write_bytes(raw_bytes)
+        voices = [v for v in self.list_imported_voices() if v.get("filename") != safe_name]
+        entry = {
+            "id": f"voice-{int(time.time())}",
+            "name": display_name or Path(safe_name).stem,
+            "filename": safe_name,
+            "path": str(dest),
+            "importedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        voices.insert(0, entry)
+        VOICES_INDEX.write_text(json.dumps(voices, indent=2, ensure_ascii=False), encoding="utf-8")
+        return entry
+
+    def delete_imported_voice(self, voice_id: str) -> bool:
+        voices = self.list_imported_voices()
+        kept = []
+        removed = False
+        for v in voices:
+            if v.get("id") == voice_id:
+                removed = True
+                p = Path(v.get("path", ""))
+                if p.exists():
+                    p.unlink()
+            else:
+                kept.append(v)
+        if removed:
+            VOICES_INDEX.write_text(json.dumps(kept, indent=2, ensure_ascii=False), encoding="utf-8")
+        return removed
 
     def list_voices(self) -> List[Dict[str, str]]:
         try:

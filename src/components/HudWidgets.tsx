@@ -14,13 +14,21 @@ import {
   Wifi,
 } from 'lucide-react';
 import { MULTI_API_PROVIDERS, OrbState, ProviderId } from '../utils/copernicEngine';
+import { ClientDeviceTelemetry } from '../utils/deviceTelemetry';
 import { TranscriptDrawer, TranscriptEntry } from './TranscriptDrawer';
 
 export interface TelemetryData {
   hostname?: string;
+  source?: 'local-windows' | 'server-host';
   cpu: { percent: number; cores: number; freq_mhz: number; temp_c?: number | null };
   ram: { used_gb: number; total_gb: number; percent: number };
-  gpu: { name: string; load_percent: number; vram_used_mb: number; vram_total_mb: number; temp_c?: number | null };
+  gpu: {
+    name: string;
+    load_percent: number | null;
+    vram_used_mb: number | null;
+    vram_total_mb: number | null;
+    temp_c?: number | null;
+  };
   battery?: { percent: number; plugged: boolean } | null;
   disks: Array<{ mount: string; used_gb: number; total_gb: number; percent: number }>;
   network: { rx_kbps: number; tx_kbps: number };
@@ -37,6 +45,7 @@ export type CallSessionState = 'idle' | 'ringing_outgoing' | 'ringing_incoming' 
 
 interface HudWidgetsProps {
   telemetry: TelemetryData | null;
+  clientTelemetry: ClientDeviceTelemetry | null;
   orbState: OrbState;
   userTitle: string;
   language: string;
@@ -70,6 +79,7 @@ const STATE_LABELS: Record<OrbState, string> = {
 
 export const HudWidgets: React.FC<HudWidgetsProps> = ({
   telemetry,
+  clientTelemetry,
   orbState,
   userTitle,
   language,
@@ -173,55 +183,107 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
           </div>
         </section>
 
-        {/* Top Right: Live Hardware Telemetry */}
+        {/* Top Right: Real Hardware Telemetry (User Device + Host OS) */}
         <aside
           aria-label="Télémétrie matérielle en direct"
-          className="pointer-events-auto hidden md:block w-[360px] rounded-xl border border-white/10 bg-[#07090e]/90 px-4 py-3"
+          className="pointer-events-auto hidden md:block w-[370px] rounded-xl border border-white/10 bg-[#07090e]/90 px-4 py-3"
         >
-          <div className="mb-2 flex items-center justify-between text-xs text-slate-400">
+          <div className="mb-2 flex items-center justify-between gap-2 text-xs text-slate-400">
             <span className="inline-flex items-center gap-1.5 font-medium text-slate-200 whitespace-nowrap">
               <Cpu className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
-              Télémétrie Matérielle
+              {telemetry?.source === 'local-windows' ? 'PC Windows Local' : 'Appareil & Hôte'}
             </span>
-            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-              {telemetry?.hostname || 'WINDOWS-PC'}
+            <span className="font-mono text-[11px] text-cyan-300 truncate tabular-nums">
+              {telemetry?.source === 'local-windows'
+                ? telemetry.hostname || 'WINDOWS-PC'
+                : clientTelemetry?.deviceLabel || telemetry?.hostname || 'Détection...'}
             </span>
           </div>
 
-          <div className="grid grid-cols-2 gap-x-5 gap-y-1.5 font-mono text-xs tabular-nums">
+          <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-xs tabular-nums">
             <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
               <span className="text-slate-500">CPU</span>
-              <span>{telemetry ? `${telemetry.cpu.percent}% · ${telemetry.cpu.temp_c ?? 48}°C` : '--'}</span>
+              <span>
+                {telemetry
+                  ? `${telemetry.cpu.percent}%${
+                      telemetry.cpu.temp_c != null
+                        ? ` · ${telemetry.cpu.temp_c}°C`
+                        : ` · ${clientTelemetry?.cpuCores ?? telemetry.cpu.cores}c`
+                    }`
+                  : clientTelemetry
+                    ? `${clientTelemetry.cpuCores} cœurs`
+                    : '--'}
+              </span>
             </div>
             <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
               <span className="text-slate-500">RAM</span>
-              <span>{telemetry ? `${telemetry.ram.used_gb}/${telemetry.ram.total_gb}G` : '--'}</span>
+              <span>
+                {telemetry?.source === 'local-windows'
+                  ? `${telemetry.ram.used_gb}/${telemetry.ram.total_gb}G`
+                  : clientTelemetry?.deviceMemoryGb
+                    ? `${clientTelemetry.deviceMemoryGb} Go app.`
+                    : telemetry
+                      ? `${telemetry.ram.used_gb}/${telemetry.ram.total_gb}G`
+                      : '--'}
+              </span>
             </div>
             <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
               <span className="text-slate-500">GPU</span>
-              <span>{telemetry ? `${telemetry.gpu.load_percent}% · ${telemetry.gpu.temp_c ?? 45}°C` : '--'}</span>
+              <span>
+                {telemetry?.gpu.load_percent != null
+                  ? `${telemetry.gpu.load_percent}%${telemetry.gpu.temp_c != null ? ` · ${telemetry.gpu.temp_c}°C` : ''}`
+                  : clientTelemetry?.gpuName
+                    ? 'WebGL actif'
+                    : 'N/A'}
+              </span>
             </div>
             <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
-              <span className="text-slate-500">VRAM</span>
-              <span>{telemetry ? `${Math.round(telemetry.gpu.vram_used_mb / 100) / 10}G` : '--'}</span>
+              <span className="text-slate-500">
+                {telemetry?.gpu.vram_used_mb != null ? 'VRAM' : 'ÉCRAN'}
+              </span>
+              <span>
+                {telemetry?.gpu.vram_used_mb != null
+                  ? `${Math.round(telemetry.gpu.vram_used_mb / 100) / 10}G`
+                  : clientTelemetry?.screenResolution || 'N/A'}
+              </span>
             </div>
             <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
               <span className="text-slate-500">BAT</span>
               <span>
-                {telemetry?.battery ? `${telemetry.battery.percent}%${telemetry.battery.plugged ? '+' : ''}` : 'AC'}
+                {clientTelemetry?.battery
+                  ? `${clientTelemetry.battery.percent}%${clientTelemetry.battery.plugged ? '+' : ''}`
+                  : telemetry?.battery
+                    ? `${telemetry.battery.percent}%${telemetry.battery.plugged ? '+' : ''}`
+                    : 'Secteur'}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
               <span className="text-slate-500">NET</span>
-              <span>{telemetry ? `${telemetry.network.rx_kbps}/${telemetry.network.tx_kbps}k` : '--'}</span>
+              <span>
+                {telemetry && (telemetry.network.rx_kbps > 0 || telemetry.network.tx_kbps > 0)
+                  ? `${telemetry.network.rx_kbps}/${telemetry.network.tx_kbps}k`
+                  : clientTelemetry?.network.downlinkMbps != null
+                    ? `${clientTelemetry.network.downlinkMbps} Mbps`
+                    : clientTelemetry?.network.online
+                      ? 'En ligne'
+                      : '--'}
+              </span>
             </div>
           </div>
 
-          {telemetry?.disks?.[0] && (
-            <div className="mt-2 flex items-center justify-between border-t border-white/10 pt-1.5 font-mono text-[11px] text-slate-400 tabular-nums whitespace-nowrap">
-              <span>Disque {telemetry.disks[0].mount}</span>
+          {(clientTelemetry?.gpuName || telemetry?.gpu.name) && (
+            <div className="mt-2 truncate border-t border-white/10 pt-1.5 font-mono text-[11px] text-slate-300">
+              GPU : {telemetry?.source === 'local-windows' ? telemetry.gpu.name : clientTelemetry?.gpuName || telemetry?.gpu.name}
+            </div>
+          )}
+
+          {(telemetry?.disks?.[0] || clientTelemetry?.storage) && (
+            <div className="mt-1 flex items-center justify-between font-mono text-[11px] text-slate-400 tabular-nums whitespace-nowrap">
+              <span>{telemetry?.disks?.[0] ? `Disque ${telemetry.disks[0].mount}` : 'Stockage navigateur'}</span>
               <span>
-                {telemetry.disks[0].used_gb} / {telemetry.disks[0].total_gb} Go ({telemetry.disks[0].percent}%)
+                {telemetry?.disks?.[0]
+                  ? `${telemetry.disks[0].used_gb} / ${telemetry.disks[0].total_gb} Go (${telemetry.disks[0].percent}%)`
+                  : `${clientTelemetry?.storage?.used_gb} / ${clientTelemetry?.storage?.total_gb} Go`}
               </span>
             </div>
           )}

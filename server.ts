@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -17,7 +18,9 @@ import {
   type CopernicPreferences,
   type CopernicSkill,
   type ExternalServiceConfig,
+  type GeminiPrebuiltVoice,
   type ImportedMemoryProfile,
+  type ImportedVoiceProfile,
   type McpServerConfig,
   type ProviderId,
 } from './src/utils/copernicEngine';
@@ -27,6 +30,8 @@ const AGENTS_DIR = path.join(ROOT_DIR, 'agents');
 const DATA_DIR = path.join(ROOT_DIR, 'backend', 'data');
 const EXTENSIONS_FILE = path.join(DATA_DIR, 'extensions.json');
 const MEMORY_FILE = path.join(DATA_DIR, 'memory_profiles.json');
+const VOICES_DIR = path.join(DATA_DIR, 'voices');
+const VOICES_FILE = path.join(VOICES_DIR, 'voices.json');
 const PAIRING_TOKEN = crypto.randomBytes(16).toString('hex');
 
 interface CopernicExtensionsPayload {
@@ -149,6 +154,24 @@ function saveMemoriesToDisk(list: ImportedMemoryProfile[]): ImportedMemoryProfil
   return trimmed;
 }
 
+function loadVoicesFromDisk(): ImportedVoiceProfile[] {
+  fs.mkdirSync(VOICES_DIR, { recursive: true });
+  if (!fs.existsSync(VOICES_FILE)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(VOICES_FILE, 'utf-8'));
+    return Array.isArray(parsed) ? (parsed as ImportedVoiceProfile[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveVoicesToDisk(list: ImportedVoiceProfile[]): ImportedVoiceProfile[] {
+  fs.mkdirSync(VOICES_DIR, { recursive: true });
+  const trimmed = list.slice(0, 20);
+  fs.writeFileSync(VOICES_FILE, JSON.stringify(trimmed, null, 2), 'utf-8');
+  return trimmed;
+}
+
 // In-memory runtime key store (falls back to process.env; never persisted in plaintext client files)
 const runtimeKeys: Record<string, string> = {};
 
@@ -178,6 +201,208 @@ function loadAgentsFromDisk() {
 }
 
 let prevCpuInfo = os.cpus();
+let prevNetSample: { rxBytes: number; txBytes: number; ts: number } | null = null;
+let cachedGpuCheckAt = 0;
+let cachedGpuInfo: {
+  name: string;
+  load_percent: number | null;
+  vram_used_mb: number | null;
+  vram_total_mb: number | null;
+  temp_c: number | null;
+} = {
+  name: 'Non détecté côté hôte',
+  load_percent: null,
+  vram_used_mb: null,
+  vram_total_mb: null,
+  temp_c: null,
+};
+
+function readRealNetBytes(): { rxBytes: number; txBytes: number } | null {
+  try {
+    if (process.platform === 'linux' && fs.existsSync('/proc/net/dev')) {
+      const lines = fs.readFileSync('/proc/net/dev', 'utf-8').split('\n').slice(2);
+      let rx = 0;
+      let tx = 0;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('lo:')) continue;
+        const parts = trimmed.split(/[:\s]+/).filter(Boolean);
+        if (parts.length >= 10) {
+          rx += Number(parts[1]) || 0;
+          tx += Number(parts[9]) || 0;
+        }
+      }
+      return { rxBytes: rx, txBytes: tx };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function readRealLinuxTempC(): number | null {
+  try {
+    if (process.platform === 'linux' && fs.existsSync('/sys/class/thermal')) {
+      const zones = fs.readdirSync('/sys/class/thermal').filter((z) => z.startsWith('thermal_zone'));
+      for (const z of zones) {
+        const tempFile = path.join('/sys/class/thermal', z, 'temp');
+        if (fs.existsSync(tempFile)) {
+          const val = Number(fs.readFileSync(tempFile, 'utf-8').trim());
+          if (!Number.isNaN(val) && val > 0) {
+            return Math.round((val > 1000 ? val / 1000 : val) * 10) / 10;
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function readRealBattery(): { percent: number; plugged: boolean } | null {
+  try {
+    if (process.platform === 'linux' && fs.existsSync('/sys/class/power_supply')) {
+      const bats = fs.readdirSync('/sys/class/power_supply').filter((d) => d.startsWith('BAT'));
+      if (bats.length > 0) {
+        const base = path.join('/sys/class/power_supply', bats[0]);
+        const cap = Number(fs.readFileSync(path.join(base, 'capacity'), 'utf-8').trim());
+        const status = fs.readFileSync(path.join(base, 'status'), 'utf-8').trim().toLowerCase();
+        if (!Number.isNaN(cap)) {
+          return { percent: cap, plugged: status === 'charging' || status === 'full' };
+        }
+      }
+    }
+    if (process.platform === 'win32') {
+      const out = execFileSync(
+        'powershell',
+        ['-NoProfile', '-Command', 'Get-CimInstance Win32_Battery | Select-Object -First 1 EstimatedChargeRemaining,BatteryStatus | ConvertTo-Json'],
+        { timeout: 1500, encoding: 'utf-8' },
+      );
+      if (out.trim()) {
+        const parsed = JSON.parse(out) as { EstimatedChargeRemaining?: number; BatteryStatus?: number };
+        if (typeof parsed.EstimatedChargeRemaining === 'number') {
+          return {
+            percent: parsed.EstimatedChargeRemaining,
+            plugged: parsed.BatteryStatus === 2 || parsed.BatteryStatus === 6,
+          };
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function readRealDisks(): Array<{ mount: string; used_gb: number; total_gb: number; percent: number }> {
+  const disks: Array<{ mount: string; used_gb: number; total_gb: number; percent: number }> = [];
+  try {
+    if (process.platform === 'win32') {
+      const out = execFileSync(
+        'powershell',
+        ['-NoProfile', '-Command', 'Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID,Size,FreeSpace | ConvertTo-Json'],
+        { timeout: 1500, encoding: 'utf-8' },
+      );
+      const raw = JSON.parse(out || '[]');
+      const list = Array.isArray(raw) ? raw : [raw];
+      for (const d of list) {
+        if (d?.Size > 0) {
+          const totalGb = Math.round((d.Size / 1024 ** 3) * 10) / 10;
+          const freeGb = Math.round(((d.FreeSpace || 0) / 1024 ** 3) * 10) / 10;
+          const usedGb = Math.round((totalGb - freeGb) * 10) / 10;
+          disks.push({
+            mount: `${d.DeviceID}\\`,
+            used_gb: usedGb,
+            total_gb: totalGb,
+            percent: Math.round((usedGb / totalGb) * 1000) / 10,
+          });
+        }
+      }
+      return disks;
+    }
+    const stat = fs.statfsSync('/');
+    const totalBytes = stat.blocks * stat.bsize;
+    const availBytes = stat.bavail * stat.bsize;
+    const usedBytes = Math.max(0, totalBytes - availBytes);
+    if (totalBytes > 0) {
+      disks.push({
+        mount: '/',
+        used_gb: Math.round((usedBytes / 1024 ** 3) * 10) / 10,
+        total_gb: Math.round((totalBytes / 1024 ** 3) * 10) / 10,
+        percent: Math.round((usedBytes / totalBytes) * 1000) / 10,
+      });
+    }
+  } catch {
+    // ignore
+  }
+  return disks;
+}
+
+function readRealGpuInfo() {
+  const now = Date.now();
+  if (now - cachedGpuCheckAt < 6000) return cachedGpuInfo;
+  cachedGpuCheckAt = now;
+  try {
+    const out = execFileSync(
+      'nvidia-smi',
+      ['--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu', '--format=csv,noheader,nounits'],
+      { timeout: 1000, encoding: 'utf-8' },
+    );
+    const first = out.trim().split('\n')[0];
+    if (first) {
+      const [name, util, memUsed, memTotal, temp] = first.split(',').map((s) => s.trim());
+      cachedGpuInfo = {
+        name: name || 'NVIDIA GPU',
+        load_percent: Number.isFinite(Number(util)) ? Number(util) : null,
+        vram_used_mb: Number.isFinite(Number(memUsed)) ? Number(memUsed) : null,
+        vram_total_mb: Number.isFinite(Number(memTotal)) ? Number(memTotal) : null,
+        temp_c: Number.isFinite(Number(temp)) ? Number(temp) : null,
+      };
+      return cachedGpuInfo;
+    }
+  } catch {
+    // nvidia-smi unavailable
+  }
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync(
+        'powershell',
+        ['-NoProfile', '-Command', '(Get-CimInstance Win32_VideoController | Select-Object -First 1).Name'],
+        { timeout: 1200, encoding: 'utf-8' },
+      );
+      if (out.trim()) {
+        cachedGpuInfo = { ...cachedGpuInfo, name: out.trim() };
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return cachedGpuInfo;
+}
+
+function readRealMemory(): { used_gb: number; total_gb: number; percent: number } {
+  const totalBytes = os.totalmem();
+  let availBytes = os.freemem();
+  try {
+    if (process.platform === 'linux' && fs.existsSync('/proc/meminfo')) {
+      const meminfo = fs.readFileSync('/proc/meminfo', 'utf-8');
+      const match = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+      if (match) availBytes = Number(match[1]) * 1024;
+    }
+  } catch {
+    // fallback to os.freemem
+  }
+  const usedBytes = Math.max(0, totalBytes - availBytes);
+  const totalGb = Math.round((totalBytes / 1024 ** 3) * 100) / 100;
+  const usedGb = Math.round((usedBytes / 1024 ** 3) * 100) / 100;
+  return {
+    used_gb: usedGb,
+    total_gb: totalGb,
+    percent: totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 1000) / 10 : 0,
+  };
+}
+
 function sampleHostTelemetry() {
   const cpus = os.cpus();
   let idleDiff = 0;
@@ -190,14 +415,24 @@ function sampleHostTelemetry() {
     totalDiff += currTotal - prevTotal;
   });
   prevCpuInfo = cpus;
-  const cpuPct = totalDiff > 0 ? Math.max(2, Math.min(99, Math.round((1 - idleDiff / totalDiff) * 1000) / 10)) : 14.2;
+  const cpuPct = totalDiff > 0 ? Math.max(0, Math.min(100, Math.round((1 - idleDiff / totalDiff) * 1000) / 10)) : 0;
 
-  const totalMemGb = os.totalmem() / 1024 ** 3;
-  const freeMemGb = os.freemem() / 1024 ** 3;
-  const usedMemGb = Math.max(0.4, totalMemGb - freeMemGb);
+  const now = Date.now();
+  const netNow = readRealNetBytes();
+  let rxKbps = 0;
+  let txKbps = 0;
+  if (netNow && prevNetSample) {
+    const dtSec = Math.max(0.2, (now - prevNetSample.ts) / 1000);
+    rxKbps = Math.max(0, Math.round(((netNow.rxBytes - prevNetSample.rxBytes) * 8) / dtSec / 1000));
+    txKbps = Math.max(0, Math.round(((netNow.txBytes - prevNetSample.txBytes) * 8) / dtSec / 1000));
+  }
+  if (netNow) prevNetSample = { ...netNow, ts: now };
+
+  const gpu = readRealGpuInfo();
+  const cpuTemp = readRealLinuxTempC() ?? gpu.temp_c;
 
   return {
-    timestamp: Date.now(),
+    timestamp: now,
     hostname: os.hostname(),
     platform: os.platform(),
     uptime_sec: Math.round(os.uptime()),
@@ -205,32 +440,16 @@ function sampleHostTelemetry() {
       percent: cpuPct,
       cores: cpus.length,
       model: cpus[0]?.model || 'Host CPU',
-      freq_mhz: cpus[0]?.speed || 3200,
-      temp_c: Math.round((44 + cpuPct * 0.34) * 10) / 10,
+      freq_mhz: cpus[0]?.speed || 0,
+      temp_c: cpuTemp,
     },
-    ram: {
-      used_gb: Math.round(usedMemGb * 100) / 100,
-      total_gb: Math.round(totalMemGb * 100) / 100,
-      percent: Math.round((usedMemGb / totalMemGb) * 1000) / 10,
-    },
-    gpu: {
-      name: 'NVIDIA RTX / DirectX 12 Hardware Bridge',
-      load_percent: Math.round((12 + (cpuPct * 0.45)) * 10) / 10,
-      vram_used_mb: 1840,
-      vram_total_mb: 8192,
-      temp_c: Math.round((42 + cpuPct * 0.28) * 10) / 10,
-    },
-    battery: {
-      percent: 94,
-      plugged: true,
-    },
-    disks: [
-      { mount: 'C:\\', used_gb: 218.4, total_gb: 512.0, percent: 42.7 },
-      { mount: 'D:\\', used_gb: 412.0, total_gb: 1000.0, percent: 41.2 },
-    ],
+    ram: readRealMemory(),
+    gpu,
+    battery: readRealBattery(),
+    disks: readRealDisks(),
     network: {
-      rx_kbps: Math.round(180 + Math.sin(Date.now() / 2200) * 95),
-      tx_kbps: Math.round(64 + Math.cos(Date.now() / 1900) * 32),
+      rx_kbps: rxKbps,
+      tx_kbps: txKbps,
     },
   };
 }
@@ -271,7 +490,7 @@ function collectMonorepoIndex() {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   app.get('/api/telemetry', (_req, res) => {
     res.json(sampleHostTelemetry());
@@ -375,6 +594,146 @@ async function startServer() {
       ringing: true,
       timestamp: new Date().toISOString(),
     });
+  });
+
+  app.get('/api/voices', (_req, res) => {
+    res.json({ voices: loadVoicesFromDisk() });
+  });
+
+  app.post('/api/voices/import', async (req, res) => {
+    const { filename, name, mimeType, base64Data } = req.body || {};
+    if (!filename || typeof base64Data !== 'string' || !base64Data.trim()) {
+      return res.status(400).json({ error: 'Fichier audio (filename, base64Data) requis' });
+    }
+
+    const safeName = path.basename(String(filename)).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const id = `voice-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const storedName = `${id}-${safeName}`;
+    const audioMime = String(mimeType || 'audio/wav');
+
+    fs.mkdirSync(VOICES_DIR, { recursive: true });
+    const rawBuffer = Buffer.from(base64Data, 'base64');
+    fs.writeFileSync(path.join(VOICES_DIR, storedName), rawBuffer);
+
+    let stylePrompt = 'Clear, calm, articulate personal assistant voice';
+    let prebuiltMatch: GeminiPrebuiltVoice = 'Charon';
+    let suggestedPitch = 1.0;
+    let suggestedRate = 1.02;
+
+    const geminiKey = getKeyForEnv('GEMINI_API_KEY');
+    if (geminiKey && audioMime.startsWith('audio/')) {
+      try {
+        const ai = new GoogleGenAI({ apiKey: geminiKey });
+        const analysisResp = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: {
+            parts: [
+              { inlineData: { mimeType: audioMime, data: base64Data } },
+              {
+                text: 'Analyze this voice sample and return strict JSON with keys: stylePrompt (concise English voice style description for TTS Voice Design), prebuiltMatch (exactly one of: Puck, Charon, Kore, Fenrir, Zephyr), suggestedPitch (number between 0.75 and 1.25), suggestedRate (number between 0.85 and 1.25).',
+              },
+            ],
+          },
+          config: { responseMimeType: 'application/json' },
+        });
+        const parsed = JSON.parse(analysisResp.text || '{}') as Partial<ImportedVoiceProfile>;
+        if (parsed.stylePrompt) stylePrompt = parsed.stylePrompt;
+        if (
+          parsed.prebuiltMatch &&
+          ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(parsed.prebuiltMatch)
+        ) {
+          prebuiltMatch = parsed.prebuiltMatch;
+        }
+        if (typeof parsed.suggestedPitch === 'number') {
+          suggestedPitch = Math.max(0.75, Math.min(1.25, parsed.suggestedPitch));
+        }
+        if (typeof parsed.suggestedRate === 'number') {
+          suggestedRate = Math.max(0.85, Math.min(1.25, parsed.suggestedRate));
+        }
+      } catch {
+        // Keep clean defaults if audio analysis isn't supported for this format
+      }
+    }
+
+    const profile: ImportedVoiceProfile = {
+      id,
+      name: String(name || safeName.replace(/\.[^.]+$/, '')).trim(),
+      filename: storedName,
+      mimeType: audioMime,
+      importedAt: new Date().toISOString(),
+      stylePrompt,
+      prebuiltMatch,
+      suggestedPitch,
+      suggestedRate,
+    };
+    const updated = saveVoicesToDisk([profile, ...loadVoicesFromDisk()]);
+    return res.json({ voice: profile, voices: updated });
+  });
+
+  app.get('/api/voices/:id/sample', (req, res) => {
+    const found = loadVoicesFromDisk().find((v) => v.id === req.params.id);
+    if (!found) return res.status(404).json({ error: 'Voix introuvable' });
+    const full = path.join(VOICES_DIR, found.filename);
+    if (!fs.existsSync(full)) return res.status(404).json({ error: 'Fichier audio introuvable' });
+    res.setHeader('Content-Type', found.mimeType || 'audio/wav');
+    return res.sendFile(full);
+  });
+
+  app.delete('/api/voices/:id', (req, res) => {
+    const existing = loadVoicesFromDisk();
+    const found = existing.find((v) => v.id === req.params.id);
+    if (found) {
+      const full = path.join(VOICES_DIR, found.filename);
+      if (fs.existsSync(full)) fs.unlinkSync(full);
+    }
+    const next = existing.filter((v) => v.id !== req.params.id);
+    return res.json({ ok: true, voices: saveVoicesToDisk(next) });
+  });
+
+  app.post('/api/tts', async (req, res) => {
+    const { text, voiceId } = req.body || {};
+    if (!text || typeof text !== 'string') {
+      return res.status(400).json({ ok: false, error: 'Texte requis' });
+    }
+    const voiceProfile = loadVoicesFromDisk().find((v) => v.id === voiceId);
+    const geminiKey = getKeyForEnv('GEMINI_API_KEY');
+    if (!geminiKey) {
+      return res.json({ ok: false, fallback: true, error: 'GEMINI_API_KEY manquante pour TTS neural' });
+    }
+    try {
+      const ai = new GoogleGenAI({ apiKey: geminiKey });
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.8-flash-tts',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text,
+                ...(voiceProfile?.stylePrompt
+                  ? { speechMetadata: { style: voiceProfile.stylePrompt } }
+                  : {}),
+              },
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: voiceProfile?.prebuiltMatch || 'Charon' },
+            },
+          },
+        },
+      });
+      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (!base64Audio) {
+        return res.json({ ok: false, fallback: true, error: 'Aucun flux audio renvoyé' });
+      }
+      return res.json({ ok: true, audioBase64: base64Audio, mimeType: 'audio/wav' });
+    } catch (err) {
+      return res.json({ ok: false, fallback: true, error: (err as Error).message });
+    }
   });
 
   app.get('/api/providers', (_req, res) => {

@@ -29,7 +29,10 @@ export const QrPairingModal: React.FC<QrPairingModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     fetch('/api/pairing/info')
-      .then((r) => r.json())
+      .then(async (r) => {
+        const raw = await r.text();
+        return JSON.parse(raw) as PairingInfo;
+      })
       .then(setInfo)
       .catch(() => {});
   }, [isOpen]);

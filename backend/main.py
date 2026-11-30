@@ -306,6 +306,25 @@ async def api_initiate_call(payload: CallInitiatePayload):
     return {"ok": True, "transport": payload.transport, "bluetooth_pushed": bt_sent}
 
 
+@app.get("/api/voices")
+def api_list_voices():
+    return {"system_voices": voice.list_voices(), "imported_voices": voice.list_imported_voices()}
+
+
+@app.post("/api/voices/import")
+async def api_import_voice(file: UploadFile = File(...)):
+    raw = await file.read()
+    entry = voice.import_voice(file.filename or "custom_voice.wav", raw)
+    return {"voice": entry, "imported_voices": voice.list_imported_voices()}
+
+
+@app.delete("/api/voices/{voice_id}")
+def api_delete_voice(voice_id: str):
+    if not voice.delete_imported_voice(voice_id):
+        raise HTTPException(status_code=404, detail="Voix introuvable")
+    return {"ok": True, "imported_voices": voice.list_imported_voices()}
+
+
 @app.post("/api/os/shell")
 def api_shell(payload: ShellPayload):
     return execute_shell(payload.command, payload.shell_type, payload.confirmed)

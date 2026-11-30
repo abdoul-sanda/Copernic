@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildPersonalizedSystemPrompt,
+  cleanGpuRendererName,
   computeOrbDynamics,
   detectWakeWord,
   extractMemorySummary,
@@ -102,4 +103,12 @@ test('buildPersonalizedSystemPrompt injects userTitle, language, memories, skill
   assert.ok(prompt.includes('Python'));
   assert.ok(prompt.includes('Audit Secu'));
   assert.ok(prompt.includes('GitHub MCP'));
+});
+
+test('cleanGpuRendererName extracts real GPU model from ANGLE strings', () => {
+  assert.equal(
+    cleanGpuRendererName('ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)'),
+    'NVIDIA GeForce RTX 4070 (0x00002786)',
+  );
+  assert.equal(cleanGpuRendererName('Apple M2 Pro'), 'Apple M2 Pro');
 });

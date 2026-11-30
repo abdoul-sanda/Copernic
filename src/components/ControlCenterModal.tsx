@@ -10,11 +10,13 @@ import {
   FolderGit2,
   KeyRound,
   Lock,
+  Mic,
   Monitor,
   Phone,
   PhoneCall,
   PhoneIncoming,
   PhoneOff,
+  Play,
   Plug,
   Plus,
   QrCode,
@@ -23,6 +25,7 @@ import {
   Sliders,
   Smartphone,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   Video,
@@ -38,6 +41,7 @@ import {
   CopernicSkill,
   ExternalServiceConfig,
   ImportedMemoryProfile,
+  ImportedVoiceProfile,
   McpServerConfig,
   MULTI_API_PROVIDERS,
   OrbPaletteMode,
@@ -79,6 +83,11 @@ interface ControlCenterModalProps {
   preferences: CopernicPreferences;
   onUpdatePreferences: (patch: Partial<CopernicPreferences>) => void;
   onTestVoice: () => void;
+  importedVoices: ImportedVoiceProfile[];
+  onImportVoiceFile: (file: File, customName?: string) => Promise<void>;
+  onDeleteImportedVoice: (id: string) => Promise<void>;
+  localWindowsBridge: boolean;
+  onToggleLocalWindowsBridge: (enabled: boolean) => void;
   paletteMode: OrbPaletteMode;
   onChangePalette: (mode: OrbPaletteMode) => void;
   agents: CopernicAgent[];
@@ -123,6 +132,11 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   preferences,
   onUpdatePreferences,
   onTestVoice,
+  importedVoices,
+  onImportVoiceFile,
+  onDeleteImportedVoice,
+  localWindowsBridge,
+  onToggleLocalWindowsBridge,
   paletteMode,
   onChangePalette,
   agents,
@@ -160,6 +174,11 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const [importFeedback, setImportFeedback] = useState<string>('');
   const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [voiceImportBusy, setVoiceImportBusy] = useState(false);
+  const [voiceFeedback, setVoiceFeedback] = useState('');
+  const [voiceCustomName, setVoiceCustomName] = useState('');
+  const [recordingSample, setRecordingSample] = useState(false);
+  const recorderRef = React.useRef<MediaRecorder | null>(null);
 
   // Form states for MCP / Skills / Services / Memory
   const [newMcpName, setNewMcpName] = useState('');
@@ -402,13 +421,13 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
         </div>
 
         {/* Tabs */}
-        <nav className="flex items-center gap-1.5 overflow-x-auto border-b border-white/10 bg-black/60 px-6 py-2.5">
+        <nav className="flex flex-wrap items-center gap-1.5 border-b border-white/10 bg-black/60 px-6 py-2.5">
           {tabs.map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => onChangeTab(t.id)}
-              className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium whitespace-nowrap transition-colors ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
                 activeTab === t.id
                   ? 'bg-white text-black'
                   : 'text-slate-300 hover:bg-white/10 hover:text-white'
@@ -528,11 +547,11 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                 </div>
               </div>
 
-              {/* Voice Synthesis Settings */}
+              {/* Voice Synthesis & Imported Voice Settings */}
               <div className="rounded-xl border border-white/10 bg-black p-5 space-y-4">
                 <div className="flex items-center justify-between">
                   <h3 className="font-display text-sm font-semibold text-white">
-                    Voix de réponse (SAPI5 / Synthèse)
+                    Voix de réponse & Importation vocale
                   </h3>
                   <button
                     type="button"
@@ -544,9 +563,173 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                   </button>
                 </div>
 
+                {/* Custom Voice Import / Recording */}
+                <div className="rounded-lg border border-cyan-400/25 bg-[#090c12] p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-cyan-200">
+                        Importer une voix personnalisée (.wav, .mp3, .ogg, .m4a)
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Copernic analyse votre échantillon vocal et l&apos;utilise immédiatement pour vous répondre.
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={voiceCustomName}
+                      onChange={(e) => setVoiceCustomName(e.target.value)}
+                      placeholder="Nom de la voix (optionnel)"
+                      className="min-w-[140px] flex-1 rounded-lg border border-white/15 bg-black px-3 py-1.5 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    />
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-black hover:bg-slate-200">
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>{voiceImportBusy ? 'Analyse...' : 'Importer fichier audio'}</span>
+                      <input
+                        type="file"
+                        accept="audio/*,.wav,.mp3,.ogg,.m4a,.webm"
+                        disabled={voiceImportBusy}
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          setVoiceImportBusy(true);
+                          setVoiceFeedback('');
+                          try {
+                            await onImportVoiceFile(f, voiceCustomName.trim() || undefined);
+                            setVoiceCustomName('');
+                            setVoiceFeedback(`Voix "${f.name}" importée et activée pour les réponses de Copernic.`);
+                          } catch (err) {
+                            setVoiceFeedback(`Erreur: ${(err as Error).message}`);
+                          } finally {
+                            setVoiceImportBusy(false);
+                            e.target.value = '';
+                          }
+                        }}
+                        className="sr-only"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (recordingSample && recorderRef.current) {
+                          recorderRef.current.stop();
+                          setRecordingSample(false);
+                          return;
+                        }
+                        try {
+                          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                          const chunks: BlobPart[] = [];
+                          const rec = new MediaRecorder(stream);
+                          rec.ondataavailable = (ev) => {
+                            if (ev.data.size > 0) chunks.push(ev.data);
+                          };
+                          rec.onstop = async () => {
+                            stream.getTracks().forEach((t) => t.stop());
+                            const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+                            const file = new File([blob], `ma-voix-${Date.now()}.webm`, {
+                              type: blob.type,
+                            });
+                            setVoiceImportBusy(true);
+                            try {
+                              await onImportVoiceFile(file, voiceCustomName.trim() || 'Ma voix enregistrée');
+                              setVoiceCustomName('');
+                              setVoiceFeedback('Échantillon vocal enregistré et activé pour Copernic.');
+                            } catch (err) {
+                              setVoiceFeedback(`Erreur: ${(err as Error).message}`);
+                            } finally {
+                              setVoiceImportBusy(false);
+                            }
+                          };
+                          recorderRef.current = rec;
+                          rec.start();
+                          setRecordingSample(true);
+                        } catch {
+                          setVoiceFeedback('Microphone inaccessible pour enregistrer un échantillon.');
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                        recordingSample
+                          ? 'border-red-400 bg-red-500/20 text-red-200'
+                          : 'border-white/20 text-slate-200 hover:bg-white/10'
+                      }`}
+                    >
+                      {recordingSample ? <Square className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                      <span>{recordingSample ? 'Arrêter' : 'Enregistrer'}</span>
+                    </button>
+                  </div>
+
+                  {voiceFeedback && (
+                    <div className="text-[11px] text-cyan-300">{voiceFeedback}</div>
+                  )}
+
+                  {importedVoices.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-slate-400">
+                        <span>Voix importées ({importedVoices.length})</span>
+                        {preferences.importedVoiceId && (
+                          <button
+                            type="button"
+                            onClick={() => onUpdatePreferences({ importedVoiceId: '' })}
+                            className="text-slate-300 hover:text-white underline"
+                          >
+                            Revenir à la voix système
+                          </button>
+                        )}
+                      </div>
+                      {importedVoices.map((v) => {
+                        const active = preferences.importedVoiceId === v.id;
+                        return (
+                          <div
+                            key={v.id}
+                            className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs ${
+                              active ? 'border-cyan-400 bg-cyan-400/10' : 'border-white/10 bg-black'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onUpdatePreferences({ importedVoiceId: v.id })}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <div className="font-medium text-white truncate">
+                                {v.name} {active && <span className="text-cyan-300">· Active</span>}
+                              </div>
+                              <div className="text-[10px] text-slate-400 truncate">
+                                {v.prebuiltMatch} · {v.stylePrompt}
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                title="Écouter l'échantillon original"
+                                onClick={() => {
+                                  const audio = new Audio(`/api/voices/${encodeURIComponent(v.id)}/sample`);
+                                  audio.play().catch(() => {});
+                                }}
+                                className="rounded p-1.5 text-slate-300 hover:bg-white/10 hover:text-white"
+                              >
+                                <Play className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Supprimer la voix ${v.name}`}
+                                onClick={() => onDeleteImportedVoice(v.id)}
+                                className="rounded p-1.5 text-slate-400 hover:bg-white/10 hover:text-red-400"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
                 <div className="space-y-1.5">
                   <label htmlFor="pref-voice-name" className="block text-xs font-medium text-slate-300">
-                    Voix système Windows / Navigateur
+                    Voix système de secours (Windows SAPI5 / Navigateur)
                   </label>
                   <select
                     id="pref-voice-name"
@@ -608,6 +791,19 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                       type="checkbox"
                       checked={preferences.wakeWordEnabled}
                       onChange={(e) => onUpdatePreferences({ wakeWordEnabled: e.target.checked })}
+                      className="h-4 w-4 accent-cyan-400"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between cursor-pointer text-xs">
+                    <div>
+                      <div className="font-medium text-white">Pont Télémétrie Windows Local (127.0.0.1:8765)</div>
+                      <div className="text-[11px] text-slate-400">Lit CPU/GPU/WMI/Disques directement depuis votre backend Python Windows</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={localWindowsBridge}
+                      onChange={(e) => onToggleLocalWindowsBridge(e.target.checked)}
                       className="h-4 w-4 accent-cyan-400"
                     />
                   </label>

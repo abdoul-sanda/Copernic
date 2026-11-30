@@ -15,13 +15,16 @@ import {
   DEFAULT_PREFERENCES,
   detectWakeWord,
   ImportedMemoryProfile,
+  ImportedVoiceProfile,
   MULTI_API_PROVIDERS,
   OrbPaletteMode,
   OrbState,
   ProviderId,
 } from './utils/copernicEngine';
+import { ClientDeviceTelemetry, collectClientDeviceTelemetry } from './utils/deviceTelemetry';
 
 const PREFS_STORAGE_KEY = 'copernic_user_preferences';
+const LOCAL_BRIDGE_STORAGE_KEY = 'copernic_local_windows_bridge';
 
 const INITIAL_EXTENSIONS: CopernicExtensionsState = {
   mcpServers: [],
@@ -42,17 +45,36 @@ async function safeFetchJson<T>(url: string, init?: RequestInit): Promise<{ ok: 
   return { ok: res.ok, status: res.status, data: parsed };
 }
 
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Impossible de lire le fichier audio.'));
+    reader.readAsDataURL(file);
+  });
+}
+
 export default function App() {
   const [orbState, setOrbState] = useState<OrbState>('idle');
   const [audioLevel, setAudioLevel] = useState(0);
   const [paletteMode, setPaletteMode] = useState<OrbPaletteMode>('spectral');
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
+  const [clientTelemetry, setClientTelemetry] = useState<ClientDeviceTelemetry | null>(null);
+  const [localWindowsBridge, setLocalWindowsBridge] = useState<boolean>(() => {
+    return localStorage.getItem(LOCAL_BRIDGE_STORAGE_KEY) === '1';
+  });
+
   const [agents, setAgents] = useState<CopernicAgent[]>([]);
   const [lockedAgentId, setLockedAgentId] = useState<string | null>(null);
   const [activeSessionAgentName, setActiveSessionAgentName] = useState<string>('orchestrator-core');
 
   const [extensions, setExtensions] = useState<CopernicExtensionsState>(INITIAL_EXTENSIONS);
   const [memories, setMemories] = useState<ImportedMemoryProfile[]>([]);
+  const [importedVoices, setImportedVoices] = useState<ImportedVoiceProfile[]>([]);
 
   const [preferences, setPreferences] = useState<CopernicPreferences>(() => {
     try {
@@ -79,7 +101,7 @@ export default function App() {
       id: 'init-1',
       time: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
       title: 'Cerveau Copernic prêt',
-      detail: 'Orchestrateur multi-agents, MCP et télémétrie matérielle initialisés.',
+      detail: 'Orchestrateur multi-agents, MCP et télémétrie appareil réel initialisés.',
     },
   ]);
 
@@ -102,6 +124,9 @@ export default function App() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const rafAudioRef = useRef<number>(0);
+  const speechRecRef = useRef<{ stop?: () => void } | null>(null);
+  const activeTtsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsAmpTimerRef = useRef<number>(0);
 
   const updatePreferences = useCallback((patch: Partial<CopernicPreferences>) => {
     setPreferences((prev) => {
@@ -119,21 +144,36 @@ export default function App() {
     return activeSessionAgentName;
   }, [activeSessionAgentName, agents, lockedAgentId]);
 
-  // Poll live host telemetry
+  // Poll real client device hardware + host OS telemetry (or local Windows Python backend if bridged)
   useEffect(() => {
-    const loadTelemetry = () => {
+    const loadTelemetry = async () => {
+      collectClientDeviceTelemetry().then(setClientTelemetry).catch(() => {});
+
+      if (localWindowsBridge) {
+        try {
+          const localRes = await safeFetchJson<TelemetryData>('http://127.0.0.1:8765/api/telemetry');
+          if (localRes.ok && localRes.data) {
+            setTelemetry({ ...localRes.data, source: 'local-windows' });
+            return;
+          }
+        } catch {
+          // Fallback cleanly to server host telemetry
+        }
+      }
+
       safeFetchJson<TelemetryData>('/api/telemetry')
         .then((res) => {
-          if (res.ok) setTelemetry(res.data);
+          if (res.ok) setTelemetry({ ...res.data, source: 'server-host' });
         })
         .catch(() => {});
     };
+
     loadTelemetry();
     const id = window.setInterval(loadTelemetry, 2500);
     return () => window.clearInterval(id);
-  }, []);
+  }, [localWindowsBridge]);
 
-  // Load disk /agents, /api/extensions, and /api/memory
+  // Load disk /agents, /api/extensions, /api/memory, and /api/voices
   useEffect(() => {
     safeFetchJson<CopernicAgent[]>('/api/agents')
       .then((res) => {
@@ -158,6 +198,12 @@ export default function App() {
         if (res.ok && Array.isArray(res.data.memories)) setMemories(res.data.memories);
       })
       .catch(() => {});
+
+    safeFetchJson<{ voices?: ImportedVoiceProfile[] }>('/api/voices')
+      .then((res) => {
+        if (res.ok && Array.isArray(res.data.voices)) setImportedVoices(res.data.voices);
+      })
+      .catch(() => {});
   }, []);
 
   const pushNotification = useCallback((title: string, detail: string) => {
@@ -165,39 +211,48 @@ export default function App() {
     setNotifications((prev) => [{ id: `${Date.now()}`, time, title, detail }, ...prev].slice(0, 12));
   }, []);
 
-  const speakResponse = useCallback(
+  const stopActivePlayback = useCallback(() => {
+    window.clearInterval(ttsAmpTimerRef.current);
+    ttsAmpTimerRef.current = 0;
+    if (activeTtsAudioRef.current) {
+      activeTtsAudioRef.current.pause();
+      activeTtsAudioRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+  }, []);
+
+  const speakWithBrowserFallback = useCallback(
     (
       text: string,
-      options?: {
-        langOverride?: string;
-        nextOrbState?: OrbState;
-        onDone?: () => void;
-      },
+      targetLang: string,
+      targetNextState: OrbState,
+      pitchOverride?: number,
+      rateOverride?: number,
+      onDone?: () => void,
     ) => {
-      const targetNextState = options?.nextOrbState ?? (callState === 'active' ? 'call' : 'idle');
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
         setOrbState(targetNextState);
-        options?.onDone?.();
+        onDone?.();
         return;
       }
       try {
         window.speechSynthesis.cancel();
         const utter = new SpeechSynthesisUtterance(text);
-        const targetLang = options?.langOverride || preferences.language;
         utter.lang = targetLang;
-        utter.rate = preferences.voiceRate;
-        utter.pitch = preferences.voicePitch;
+        utter.rate = rateOverride ?? preferences.voiceRate;
+        utter.pitch = pitchOverride ?? preferences.voicePitch;
         const voices = window.speechSynthesis.getVoices();
-        if (!options?.langOverride && preferences.voiceName) {
+        if (targetLang === preferences.language && preferences.voiceName) {
           const match = voices.find((v) => v.name === preferences.voiceName);
           if (match) utter.voice = match;
-        } else if (options?.langOverride) {
-          const langPrefix = options.langOverride.split('-')[0].toLowerCase();
+        } else {
+          const langPrefix = targetLang.split('-')[0].toLowerCase();
           const langMatch = voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix));
           if (langMatch) utter.voice = langMatch;
         }
         let ampTimer = 0;
-
         utter.onstart = () => {
           setOrbState('speaking');
           let phase = 0;
@@ -210,24 +265,100 @@ export default function App() {
           window.clearInterval(ampTimer);
           setAudioLevel(0);
           setOrbState(targetNextState);
-          options?.onDone?.();
+          onDone?.();
         };
         utter.onend = finish;
         utter.onerror = finish;
         window.speechSynthesis.speak(utter);
 
-        // Safety fallback in environments where SpeechSynthesis events do not fire (headless)
         window.setTimeout(() => {
-          if (ampTimer === 0) {
-            options?.onDone?.();
-          }
+          if (ampTimer === 0) onDone?.();
         }, 450);
       } catch {
         setOrbState(targetNextState);
-        options?.onDone?.();
+        onDone?.();
       }
     },
-    [callState, preferences.language, preferences.voiceName, preferences.voicePitch, preferences.voiceRate],
+    [preferences.language, preferences.voiceName, preferences.voicePitch, preferences.voiceRate],
+  );
+
+  const speakResponse = useCallback(
+    async (
+      text: string,
+      options?: {
+        langOverride?: string;
+        nextOrbState?: OrbState;
+        onDone?: () => void;
+      },
+    ) => {
+      stopActivePlayback();
+      const targetNextState = options?.nextOrbState ?? (callState === 'active' ? 'call' : 'idle');
+      const targetLang = options?.langOverride || preferences.language;
+      const activeImportedVoice = importedVoices.find((v) => v.id === preferences.importedVoiceId);
+
+      // If user imported and selected a custom voice, synthesize with Gemini 3.8 TTS Voice Design first
+      if (activeImportedVoice) {
+        try {
+          setOrbState('speaking');
+          const res = await safeFetchJson<{
+            ok?: boolean;
+            audioBase64?: string;
+            mimeType?: string;
+            fallback?: boolean;
+          }>('/api/tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text,
+              voiceId: activeImportedVoice.id,
+              lang: targetLang,
+            }),
+          });
+          if (res.ok && res.data.ok && res.data.audioBase64) {
+            const audio = new Audio(
+              `data:${res.data.mimeType || 'audio/wav'};base64,${res.data.audioBase64}`,
+            );
+            activeTtsAudioRef.current = audio;
+            let phase = 0;
+            ttsAmpTimerRef.current = window.setInterval(() => {
+              phase += 0.38;
+              setAudioLevel(0.32 + 0.56 * Math.abs(Math.sin(phase) * Math.cos(phase * 0.41)));
+            }, 55);
+            const cleanupAudio = () => {
+              window.clearInterval(ttsAmpTimerRef.current);
+              ttsAmpTimerRef.current = 0;
+              activeTtsAudioRef.current = null;
+              setAudioLevel(0);
+              setOrbState(targetNextState);
+              options?.onDone?.();
+            };
+            audio.onended = cleanupAudio;
+            audio.onerror = cleanupAudio;
+            await audio.play();
+            return;
+          }
+        } catch {
+          // Fall back cleanly to tuned browser speech synthesis
+        }
+      }
+
+      speakWithBrowserFallback(
+        text,
+        targetLang,
+        targetNextState,
+        activeImportedVoice?.suggestedPitch,
+        activeImportedVoice?.suggestedRate,
+        options?.onDone,
+      );
+    },
+    [
+      callState,
+      importedVoices,
+      preferences.importedVoiceId,
+      preferences.language,
+      speakWithBrowserFallback,
+      stopActivePlayback,
+    ],
   );
 
   const handleSendPrompt = useCallback(
@@ -324,6 +455,12 @@ export default function App() {
 
   const stopMicCapture = useCallback(() => {
     cancelAnimationFrame(rafAudioRef.current);
+    try {
+      speechRecRef.current?.stop?.();
+    } catch {
+      // ignore
+    }
+    speechRecRef.current = null;
     micStreamRef.current?.getTracks().forEach((t) => t.stop());
     micStreamRef.current = null;
     audioCtxRef.current?.close().catch(() => {});
@@ -377,6 +514,7 @@ export default function App() {
           interimResults: boolean;
           onresult: (evt: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void;
           start: () => void;
+          stop: () => void;
         };
         rec.lang = preferences.language;
         rec.continuous = preferences.wakeWordEnabled;
@@ -389,6 +527,7 @@ export default function App() {
             handleSendPrompt(text);
           }
         };
+        speechRecRef.current = rec;
         rec.start();
       }
     } catch {
@@ -407,9 +546,15 @@ export default function App() {
   useEffect(() => {
     return () => {
       cancelAnimationFrame(rafAudioRef.current);
+      try {
+        speechRecRef.current?.stop?.();
+      } catch {
+        // ignore
+      }
       micStreamRef.current?.getTracks().forEach((t) => t.stop());
+      stopActivePlayback();
     };
-  }, []);
+  }, [stopActivePlayback]);
 
   const handleSaveExtensions = async (next: CopernicExtensionsState) => {
     setExtensions(next);
@@ -443,6 +588,49 @@ export default function App() {
     });
     if (res.ok && res.data.memories) {
       setMemories(res.data.memories);
+    }
+  };
+
+  const handleImportVoiceFile = async (file: File, customName?: string) => {
+    const base64Data = await fileToBase64(file);
+    const res = await safeFetchJson<{
+      voice?: ImportedVoiceProfile;
+      voices?: ImportedVoiceProfile[];
+      error?: string;
+    }>('/api/voices/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filename: file.name,
+        name: customName || file.name.replace(/\.[^.]+$/, ''),
+        mimeType: file.type || 'audio/wav',
+        base64Data,
+      }),
+    });
+    if (!res.ok || !res.data.voice) {
+      throw new Error(res.data.error || 'Importation vocale impossible.');
+    }
+    if (Array.isArray(res.data.voices)) {
+      setImportedVoices(res.data.voices);
+    }
+    const created = res.data.voice;
+    updatePreferences({
+      importedVoiceId: created.id,
+      voicePitch: created.suggestedPitch,
+      voiceRate: created.suggestedRate,
+    });
+    pushNotification('Voix importée et activée', `Copernic utilisera désormais "${created.name}".`);
+  };
+
+  const handleDeleteImportedVoice = async (id: string) => {
+    const res = await safeFetchJson<{ voices?: ImportedVoiceProfile[] }>(`/api/voices/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (res.ok && Array.isArray(res.data.voices)) {
+      setImportedVoices(res.data.voices);
+      if (preferences.importedVoiceId === id) {
+        updatePreferences({ importedVoiceId: '' });
+      }
     }
   };
 
@@ -496,6 +684,7 @@ export default function App() {
       {/* Airy Zero-Overlap Peripheral HUD Widgets */}
       <HudWidgets
         telemetry={telemetry}
+        clientTelemetry={clientTelemetry}
         orbState={orbState}
         userTitle={preferences.userTitle}
         language={preferences.language}
@@ -564,10 +753,24 @@ export default function App() {
         onTestVoice={() =>
           speakResponse(
             preferences.language.startsWith('en')
-              ? `Hello ${preferences.userTitle}, Copernic voice synthesis is ready.`
-              : `Bonjour ${preferences.userTitle}, la synthèse vocale Copernic est prête.`,
+              ? `Hello ${preferences.userTitle}, Copernic voice synthesis is ready with your configured voice.`
+              : `Bonjour ${preferences.userTitle}, Copernic répond maintenant avec la voix configurée.`,
           )
         }
+        importedVoices={importedVoices}
+        onImportVoiceFile={handleImportVoiceFile}
+        onDeleteImportedVoice={handleDeleteImportedVoice}
+        localWindowsBridge={localWindowsBridge}
+        onToggleLocalWindowsBridge={(enabled) => {
+          setLocalWindowsBridge(enabled);
+          localStorage.setItem(LOCAL_BRIDGE_STORAGE_KEY, enabled ? '1' : '0');
+          pushNotification(
+            'Télémétrie appareil',
+            enabled
+              ? 'Pont Windows local (127.0.0.1:8765) activé.'
+              : 'Lecture télémétrie appareil navigateur & hôte réactivée.',
+          );
+        }}
         paletteMode={paletteMode}
         onChangePalette={setPaletteMode}
         agents={agents}
