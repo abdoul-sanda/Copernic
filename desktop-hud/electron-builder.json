@@ -1,7 +1,7 @@
 {
   "appId": "ai.copernic.desktop.hud",
   "productName": "Copernic AI",
-  "asar": true,
+  "asar": false,
   "directories": {
     "output": "release"
   },

@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import {
   CopernicAgent,
+  CopernicAutomation,
   CopernicPlugin,
   CopernicPreferences,
   CopernicSkill,
@@ -51,6 +52,7 @@ export type ControlCenterTab =
   | 'general'
   | 'providers'
   | 'extensions'
+  | 'automations'
   | 'memory'
   | 'agents'
   | 'android';
@@ -60,6 +62,7 @@ export interface CopernicExtensionsState {
   plugins: CopernicPlugin[];
   skills: CopernicSkill[];
   services: ExternalServiceConfig[];
+  automations: CopernicAutomation[];
 }
 
 interface ControlCenterModalProps {
@@ -181,6 +184,12 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   const [memoryRawText, setMemoryRawText] = useState('');
   const [memoryFeedback, setMemoryFeedback] = useState('');
 
+  const [newAutoName, setNewAutoName] = useState('');
+  const [newAutoTriggerType, setNewAutoTriggerType] = useState<'cpu_threshold' | 'schedule' | 'manual'>('cpu_threshold');
+  const [newAutoTriggerValue, setNewAutoTriggerValue] = useState('85');
+  const [newAutoActionType, setNewAutoActionType] = useState<'notify' | 'command' | 'log'>('notify');
+  const [newAutoActionPayload, setNewAutoActionPayload] = useState('');
+
   useEffect(() => {
     if (!isOpen) return;
     fetch('/api/providers')
@@ -217,9 +226,13 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
       const map: Record<string, boolean> = {};
       for (const p of data.providers || []) map[p.id] = Boolean(p.configured);
       setProviderStatus(map);
-      setTestResults((prev) => ({ ...prev, _saved: 'Clés enregistrées dans la session chiffrée.' }));
+      setTestResults((prev) => ({ ...prev, _saved: 'Clés enregistrées et persistées localement.' }));
     } catch (err) {
-      setTestResults((prev) => ({ ...prev, _saved: `Erreur: ${(err as Error).message}` }));
+      const msg = (err as Error).message || '';
+      const friendly = /failed to fetch|networkerror/i.test(msg)
+        ? 'Serveur local Copernic inaccessible (port 3000). Fermez et relancez via start-copernic.bat.'
+        : msg;
+      setTestResults((prev) => ({ ...prev, _saved: `Erreur: ${friendly}` }));
     }
   };
 
@@ -242,7 +255,11 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
         [prov]: data.ok ? `Connecté (${data.reply || 'HTTP 200'})` : `Échec: ${data.error || data.status}`,
       }));
     } catch (err) {
-      setTestResults((prev) => ({ ...prev, [prov]: `Échec: ${(err as Error).message}` }));
+      const msg = (err as Error).message || '';
+      const friendly = /failed to fetch|networkerror/i.test(msg)
+        ? 'Serveur local Copernic hors-ligne (port 3000) — relancez start-copernic.bat'
+        : msg;
+      setTestResults((prev) => ({ ...prev, [prov]: `Échec: ${friendly}` }));
     }
   };
 
@@ -350,6 +367,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
     { id: 'general', label: 'Personnalisation & Voix', icon: <Sliders className="h-3.5 w-3.5" /> },
     { id: 'providers', label: 'API & Modèles', icon: <KeyRound className="h-3.5 w-3.5" /> },
     { id: 'extensions', label: 'MCP, Plugins & Skills', icon: <Plug className="h-3.5 w-3.5" /> },
+    { id: 'automations', label: 'Automations', icon: <Radio className="h-3.5 w-3.5" /> },
     { id: 'memory', label: 'Mémoire & Discussions IA', icon: <BrainCircuit className="h-3.5 w-3.5" /> },
     { id: 'agents', label: 'Agents (.md / .json)', icon: <Bot className="h-3.5 w-3.5" /> },
     { id: 'android', label: 'Téléphone & QR', icon: <Smartphone className="h-3.5 w-3.5" /> },
@@ -1266,6 +1284,141 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                     </div>
                   ))}
                 </div>
+              </section>
+            </div>
+          )}
+
+          {/* TAB: AUTOMATIONS */}
+          {activeTab === 'automations' && (
+            <div className="space-y-6">
+              <section className="rounded-xl border border-white/10 bg-black p-5 space-y-4">
+                <h3 className="font-display text-sm font-semibold text-white flex items-center gap-2">
+                  <Radio className="h-4 w-4 text-cyan-400" />
+                  Automations & Routines Système
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Définissez des règles automatiques (seuils système, planifications ou déclencheurs) exécutées par le service de fond de Copernic.
+                </p>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3 pt-2">
+                  <input
+                    type="text"
+                    value={newAutoName}
+                    onChange={(e) => setNewAutoName(e.target.value)}
+                    placeholder="Nom de l'automatisation..."
+                    className="rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  />
+                  <select
+                    value={newAutoTriggerType}
+                    onChange={(e) => setNewAutoTriggerType(e.target.value as 'cpu_threshold' | 'schedule' | 'manual')}
+                    className="rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  >
+                    <option value="cpu_threshold">Seuil CPU (%)</option>
+                    <option value="schedule">Planification (Intervalle / Heure)</option>
+                    <option value="manual">Commande Vocale / Manuel</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={newAutoTriggerValue}
+                    onChange={(e) => setNewAutoTriggerValue(e.target.value)}
+                    placeholder="Valeur (ex: 85 ou 30m)..."
+                    className="rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex gap-3">
+                  <select
+                    value={newAutoActionType}
+                    onChange={(e) => setNewAutoActionType(e.target.value as 'notify' | 'command' | 'log')}
+                    className="w-1/3 rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  >
+                    <option value="notify">Notification & Journal</option>
+                    <option value="command">Exécuter script PowerShell</option>
+                    <option value="log">Enregistrer log système</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={newAutoActionPayload}
+                    onChange={(e) => setNewAutoActionPayload(e.target.value)}
+                    placeholder="Action / Payload (ex: Get-Process ou message)..."
+                    className="flex-1 rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newAutoName.trim()) return;
+                      const next = [
+                        {
+                          id: `auto-${Date.now()}`,
+                          name: newAutoName.trim(),
+                          triggerType: newAutoTriggerType,
+                          triggerValue: newAutoTriggerValue.trim() || '85',
+                          actionType: newAutoActionType,
+                          actionPayload: newAutoActionPayload.trim() || 'Action exécutée',
+                          enabled: true,
+                        },
+                        ...(extensions.automations || []),
+                      ];
+                      onSaveExtensions({ ...extensions, automations: next });
+                      setNewAutoName('');
+                      setNewAutoActionPayload('');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-400 px-4 py-2 text-xs font-semibold text-black hover:bg-cyan-300"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Ajouter</span>
+                  </button>
+                </div>
+              </section>
+
+              <section className="space-y-3">
+                <h4 className="font-display text-xs font-semibold text-slate-300 uppercase tracking-wider">
+                  Automations configurées ({(extensions.automations || []).length})
+                </h4>
+                {(extensions.automations || []).map((auto) => (
+                  <div
+                    key={auto.id}
+                    className="flex items-center justify-between rounded-xl border border-white/10 bg-black p-4 text-xs"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-white">{auto.name}</span>
+                        <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] text-cyan-300 font-mono">
+                          {auto.triggerType} : {auto.triggerValue}
+                        </span>
+                      </div>
+                      <div className="text-slate-400 font-mono text-[11px]">
+                        Action ({auto.actionType}) : {auto.actionPayload}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = (extensions.automations || []).map((a) =>
+                            a.id === auto.id ? { ...a, enabled: !a.enabled } : a,
+                          );
+                          onSaveExtensions({ ...extensions, automations: next });
+                        }}
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                          auto.enabled ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/40' : 'bg-white/10 text-slate-400'
+                        }`}
+                      >
+                        {auto.enabled ? 'Actif' : 'Inactif'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = (extensions.automations || []).filter((a) => a.id !== auto.id);
+                          onSaveExtensions({ ...extensions, automations: next });
+                        }}
+                        className="rounded p-1.5 text-slate-400 hover:bg-white/10 hover:text-red-400"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </section>
             </div>
           )}

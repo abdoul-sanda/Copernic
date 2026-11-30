@@ -35,6 +35,7 @@ const INITIAL_EXTENSIONS: CopernicExtensionsState = {
   plugins: [],
   skills: [],
   services: [],
+  automations: [],
 };
 
 async function safeFetchJson<T>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data: T }> {

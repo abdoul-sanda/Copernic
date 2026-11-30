@@ -559,6 +559,16 @@ export function evaluateTelemetryAlerts(
   return alerts;
 }
 
+export interface CopernicAutomation {
+  id: string;
+  name: string;
+  triggerType: 'cpu_threshold' | 'schedule' | 'manual';
+  triggerValue: string;
+  actionType: 'notify' | 'command' | 'log';
+  actionPayload: string;
+  enabled: boolean;
+}
+
 export function buildPersonalizedSystemPrompt(
   basePrompt: string,
   prefs?: Partial<CopernicPreferences>,
@@ -576,11 +586,7 @@ export function buildPersonalizedSystemPrompt(
   };
   const langLabel = langMap[prefs?.language || 'fr-FR'] || 'français';
 
-  let out = `${basePrompt}\n\nConsignes utilisateur : Adresse-toi à l'utilisateur en l'appelant "${title}". Réponds toujours en ${langLabel}, avec un ton posé, clair et naturel pour la synthèse vocale.\nRègle Télémétrie : Ne lis et ne mentionne JAMAIS les statistiques matérielles (CPU, RAM, GPU, batterie, disque, réseau) dans tes réponses, SAUF si ${title} te les demande explicitement OU s'il existe une alerte critique signalée ci-dessous.`;
-
-  if (telemetryAlerts.length > 0) {
-    out += `\n\nAlertes matérielles critiques détectées :\n${telemetryAlerts.map((a) => `- ${a}`).join('\n')}\nPréviens brièvement ${title} de ces anomalies critiques.`;
-  }
+  let out = `${basePrompt}\n\nConsignes utilisateur : Adresse-toi à l'utilisateur en l'appelant "${title}". Réponds toujours en ${langLabel}, avec un ton posé, clair et naturel pour la synthèse vocale.\nRègle absolue : Copernic ne prend jamais l'initiative de parler, d'alerter ou de commenter l'état matériel (CPU, RAM, etc.) de son propre chef. Il ne parle et ne répond qu'exclusivement lorsqu'il est sollicité ou interrogé par ${title}.`;
 
   if (memories.length > 0) {
     const memText = memories

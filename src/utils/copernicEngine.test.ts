@@ -107,11 +107,11 @@ test('buildPersonalizedSystemPrompt injects userTitle, language, memories, skill
   assert.ok(prompt.includes('Python'));
   assert.ok(prompt.includes('Audit Secu'));
   assert.ok(prompt.includes('GitHub MCP'));
-  assert.ok(prompt.includes('Règle Télémétrie'));
+  assert.ok(prompt.includes('Règle absolue'));
   assert.equal(prompt.includes('Alertes matérielles critiques'), false);
 
   const alertPrompt = buildPersonalizedSystemPrompt('Base.', { userTitle: 'Patron' }, [], [], [], ['CPU critique à 97%']);
-  assert.ok(alertPrompt.includes('CPU critique à 97%'));
+  assert.equal(alertPrompt.includes('CPU critique à 97%'), false);
 });
 
 test('normalizeTextForSpeech converts English tech terms and irregular non-literal words for French & English TTS', () => {

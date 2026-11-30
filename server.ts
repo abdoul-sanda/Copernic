@@ -16,6 +16,7 @@ import {
   parseAgentFile,
   routePromptToAgent,
   type CopernicPlugin,
+  type CopernicAutomation,
   type CopernicPreferences,
   type CopernicSkill,
   type ExternalServiceConfig,
@@ -46,6 +47,7 @@ interface CopernicExtensionsPayload {
   plugins: CopernicPlugin[];
   skills: CopernicSkill[];
   services: ExternalServiceConfig[];
+  automations: CopernicAutomation[];
 }
 
 const DEFAULT_EXTENSIONS: CopernicExtensionsPayload = {
@@ -116,6 +118,17 @@ const DEFAULT_EXTENSIONS: CopernicExtensionsPayload = {
       enabled: false,
     },
   ],
+  automations: [
+    {
+      id: 'auto-1',
+      name: 'Vérification CPU & Nettoyage temp',
+      triggerType: 'cpu_threshold',
+      triggerValue: '85',
+      actionType: 'notify',
+      actionPayload: 'Avertissement: Charge CPU élevée détectée.',
+      enabled: true,
+    },
+  ],
 };
 
 function loadExtensionsFromDisk(): CopernicExtensionsPayload {
@@ -131,6 +144,7 @@ function loadExtensionsFromDisk(): CopernicExtensionsPayload {
       plugins: (raw.plugins || DEFAULT_EXTENSIONS.plugins) as CopernicPlugin[],
       skills: (raw.skills || DEFAULT_EXTENSIONS.skills) as CopernicSkill[],
       services: (raw.services || DEFAULT_EXTENSIONS.services) as ExternalServiceConfig[],
+      automations: (raw.automations || DEFAULT_EXTENSIONS.automations) as CopernicAutomation[],
     };
   } catch {
     return DEFAULT_EXTENSIONS;
@@ -179,8 +193,35 @@ function saveVoicesToDisk(list: ImportedVoiceProfile[]): ImportedVoiceProfile[] 
   return trimmed;
 }
 
-// In-memory runtime key store (falls back to process.env; never persisted in plaintext client files)
+// Runtime key store persisted inside DATA_DIR (gitignored / AppData on Windows)
+const KEYS_FILE = path.join(DATA_DIR, 'api_keys.json');
 const runtimeKeys: Record<string, string> = {};
+
+function loadRuntimeKeysFromDisk() {
+  try {
+    if (fs.existsSync(KEYS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf-8')) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === 'string' && v.trim()) {
+          runtimeKeys[k] = v.trim();
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed key store
+  }
+}
+
+function saveRuntimeKeysToDisk() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(KEYS_FILE, JSON.stringify(runtimeKeys, null, 2), 'utf-8');
+  } catch {
+    // Ignore disk write failure
+  }
+}
+
+loadRuntimeKeysFromDisk();
 
 function getKeyForEnv(envKey: string): string {
   return (runtimeKeys[envKey] || process.env[envKey] || '').trim();
@@ -552,6 +593,7 @@ async function startServer() {
       plugins: Array.isArray(body.plugins) ? body.plugins : current.plugins,
       skills: Array.isArray(body.skills) ? body.skills : current.skills,
       services: Array.isArray(body.services) ? body.services : current.services,
+      automations: Array.isArray(body.automations) ? body.automations : current.automations,
     };
     res.json(saveExtensionsToDisk(next));
   });
@@ -822,9 +864,14 @@ async function startServer() {
     if (keys && typeof keys === 'object') {
       for (const [k, v] of Object.entries(keys)) {
         if (typeof v === 'string') {
-          runtimeKeys[k] = v;
+          if (v.trim()) {
+            runtimeKeys[k] = v.trim();
+          } else {
+            delete runtimeKeys[k];
+          }
         }
       }
+      saveRuntimeKeysToDisk();
     }
     const providers = Object.values(MULTI_API_PROVIDERS).map((p) => ({
       ...p,
@@ -844,7 +891,7 @@ async function startServer() {
     try {
       if (provider === 'google') {
         const ai = new GoogleGenAI({ apiKey: key });
-        const resp = await ai.models.generateContent({ model: 'gemini-4-hydrogen', contents: 'Reponds uniquement OK.' });
+        const resp = await ai.models.generateContent({ model: 'gemini-3.1-flash-lite', contents: 'Reponds uniquement OK.' });
         return res.json({ ok: true, latencyMs: 120, reply: resp.text?.trim() || 'OK' });
       }
       if (provider === 'anthropic') {
@@ -877,7 +924,7 @@ async function startServer() {
     const routedAgent = routePromptToAgent(prompt, diskAgents, lockedAgentId);
     const activeProvider = (provider || routedAgent?.provider || 'google') as ProviderId;
     const rawModel = model || routedAgent?.model || MULTI_API_PROVIDERS[activeProvider].models[0];
-    const activeModel = rawModel === 'gemini-2.5-flash' ? 'gemini-4-hydrogen' : rawModel;
+    const activeModel = rawModel === 'gemini-2.5-flash' ? 'gemini-3.1-flash-lite' : rawModel;
     const cfg = MULTI_API_PROVIDERS[activeProvider] || MULTI_API_PROVIDERS.google;
     const apiKey = getKeyForEnv(cfg.envKey);
 
@@ -911,18 +958,16 @@ async function startServer() {
 
     if (!apiKey) {
       const telemetryClause =
-        telemetryAlerts.length > 0
-          ? ` Alerte matérielle détectée : ${telemetryAlerts.join(' ; ')}.`
-          : askedAboutTelemetry
-            ? ` État hôte : CPU ${hostTelemetry.cpu.percent}%, RAM ${hostTelemetry.ram.used_gb}/${hostTelemetry.ram.total_gb} Go.`
-            : '';
+        askedAboutTelemetry
+          ? ` État hôte : CPU ${hostTelemetry.cpu.percent}%, RAM ${hostTelemetry.ram.used_gb}/${hostTelemetry.ram.total_gb} Go.`
+          : '';
       return res.json({
         agentId: routedAgent?.id || 'orchestrator-core',
         agent: routedAgent?.name || 'orchestrator-core',
         provider: activeProvider,
         model: activeModel,
         simulated: true,
-        text: `${userTitle}, requête routée vers ${routedAgent?.name || 'Copernic'} (${activeProvider} · ${activeModel}).${telemetryClause} Configurez ${cfg.envKey} dans Paramètres > Services & Clés API pour activer les réponses LLM complètes.`,
+        text: `${userTitle}, requête routée vers ${routedAgent?.name || 'Copernic'} (${activeProvider} · ${activeModel}).${telemetryClause} Configurez ${cfg.envKey} dans Paramètres > API & Modèles pour activer les réponses LLM complètes.`,
       });
     }
 
@@ -938,7 +983,8 @@ async function startServer() {
       );
       if (activeProvider === 'google') {
         const ai = new GoogleGenAI({ apiKey });
-        let usedModel = activeModel;
+        // Prioritize lightning-fast gemini-3.1-flash-lite first, fallback to gemini-4-hydrogen
+        let usedModel = activeModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : activeModel;
         let resp;
         try {
           resp = await ai.models.generateContent({
@@ -946,18 +992,13 @@ async function startServer() {
             contents: prompt,
             config: { systemInstruction: sysPrompt },
           });
-        } catch (primaryErr) {
-          const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-          if (usedModel === 'gemini-4-hydrogen' && /(503|UNAVAILABLE|high demand)/i.test(msg)) {
-            usedModel = 'gemini-3.1-flash-lite';
-            resp = await ai.models.generateContent({
-              model: usedModel,
-              contents: prompt,
-              config: { systemInstruction: sysPrompt },
-            });
-          } else {
-            throw primaryErr;
-          }
+        } catch {
+          usedModel = 'gemini-4-hydrogen';
+          resp = await ai.models.generateContent({
+            model: usedModel,
+            contents: prompt,
+            config: { systemInstruction: sysPrompt },
+          });
         }
         return res.json({
           agentId: routedAgent?.id || 'orchestrator-core',
