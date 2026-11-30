@@ -30,7 +30,7 @@ const VERTEX_SHADER = /* glsl */ `
 
   void main() {
     vec3 dir = normalize(position);
-    float t = uTime * uWaveSpeed;
+    float t = uTime;
 
     // Multi-harmonic tangential + subtle radial wave field (creates silky folded rim ribbons)
     float w1 = sin(dir.x * 3.2 + dir.y * 2.1 + t * 0.95);
@@ -270,8 +270,9 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
     let disposed = false;
     let lastTime = performance.now();
     let simTime = 0;
-    let curWaveAmp = 0.2;
-    let curWaveSpeed = 0.9;
+    let smoothedAudio = 0;
+    let curWaveAmp = 0.12;
+    let curWaveSpeed = 0.65;
     let curPointSize = 2.35;
     let curExpansion = 1.0;
 
@@ -303,10 +304,13 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
       lastTime = now;
 
       const { orbState: st, audioLevel: lvl, paletteMode: pal } = stateRef.current;
-      const dyn = computeOrbDynamics(st, lvl);
-      const damp = 1 - Math.exp(-6.5 * dt);
+      const audioDamp = 1 - Math.exp(-3.0 * dt);
+      smoothedAudio = THREE.MathUtils.lerp(smoothedAudio, lvl, audioDamp);
 
-      curWaveAmp = THREE.MathUtils.lerp(curWaveAmp, dyn.waveAmplitude * 1.3, damp);
+      const dyn = computeOrbDynamics(st, smoothedAudio);
+      const damp = 1 - Math.exp(-4.2 * dt);
+
+      curWaveAmp = THREE.MathUtils.lerp(curWaveAmp, dyn.waveAmplitude, damp);
       curWaveSpeed = THREE.MathUtils.lerp(curWaveSpeed, dyn.waveSpeed, damp);
       curPointSize = THREE.MathUtils.lerp(curPointSize, 2.35 * dyn.pointSizeScale, damp);
       curExpansion = THREE.MathUtils.lerp(curExpansion, dyn.expansion, damp);
@@ -320,10 +324,10 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
       particleSphere.position.x = THREE.MathUtils.lerp(particleSphere.position.x, targetPosX, damp);
       particleSphere.position.y = THREE.MathUtils.lerp(particleSphere.position.y, targetPosY, damp);
 
-      simTime += dt;
+      simTime += dt * curWaveSpeed;
       material.uniforms.uTime.value = simTime;
       material.uniforms.uWaveAmp.value = curWaveAmp;
-      material.uniforms.uWaveSpeed.value = curWaveSpeed;
+      material.uniforms.uWaveSpeed.value = 1.0;
       material.uniforms.uPointSize.value = curPointSize;
       material.uniforms.uExpansion.value = curExpansion;
       material.uniforms.uModeSpectral.value = THREE.MathUtils.lerp(

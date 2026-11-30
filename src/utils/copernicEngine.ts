@@ -2,11 +2,14 @@ export type OrbState = 'idle' | 'listening' | 'thinking' | 'speaking' | 'call';
 export type OrbPaletteMode = 'spectral' | 'monochrome';
 export type ProviderId = 'google' | 'openai' | 'anthropic' | 'openrouter' | 'opencode';
 
+export type GeminiPrebuiltVoice = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr' | 'Orus';
+
 export interface CopernicPreferences {
   userTitle: string;
   language: 'fr-FR' | 'en-US' | 'es-ES' | 'de-DE';
   wakeGreeting: string;
   voiceName: string;
+  prebuiltVoice: GeminiPrebuiltVoice;
   importedVoiceId: string;
   voiceRate: number;
   voicePitch: number;
@@ -18,13 +21,12 @@ export const DEFAULT_PREFERENCES: CopernicPreferences = {
   language: 'fr-FR',
   wakeGreeting: 'Welcome Sir',
   voiceName: '',
+  prebuiltVoice: 'Charon',
   importedVoiceId: '',
-  voiceRate: 1.05,
-  voicePitch: 1.0,
+  voiceRate: 0.90,
+  voicePitch: 0.85,
   wakeWordEnabled: false,
 };
-
-export type GeminiPrebuiltVoice = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
 
 export interface ImportedVoiceProfile {
   id: string;
@@ -210,12 +212,113 @@ export function extractMemorySummary(sourceName: string, rawContent: string): Im
   };
 }
 
+const FR_PRONUNCIATION_RULES: Array<[RegExp, string]> = [
+  [/\bopencode\b/gi, 'Opène Code'],
+  [/\bopenai\b/gi, 'Opène A-I'],
+  [/\bopenrouter\b/gi, 'Opène Routeur'],
+  [/\bchatgpt\b/gi, 'Tchat G-P-T'],
+  [/\bdeepseek\b/gi, 'Dipe-sik'],
+  [/\bgithub\b/gi, 'Guite-heub'],
+  [/\bbluetooth\b/gi, 'Bloutouf'],
+  [/\bwi-?fi\b/gi, 'Waï-faï'],
+  [/\bwebrtc\b/gi, 'Web R-T-C'],
+  [/\bfastapi\b/gi, 'Fast A-P-I'],
+  [/\btypescript\b/gi, 'Taïpe-script'],
+  [/\bjavascript\b/gi, 'Java-script'],
+  [/\bpowershell\b/gi, 'Pawer-shell'],
+  [/\belectron\b/gi, 'Électron'],
+  [/\banthropic\b/gi, 'Anthropique'],
+  [/\bvram\b/gi, 'V-RAM'],
+  [/\bmcp\b/gi, 'M-C-P'],
+  [/\bapi\b/gi, 'A-P-I'],
+  [/\bcli\b/gi, 'C-L-I'],
+  [/\bcpu\b/gi, 'C-P-U'],
+  [/\bgpu\b/gi, 'G-P-U'],
+  [/\buac\b/gi, 'U-A-C'],
+  [/\bllm\b/gi, 'L-L-M'],
+  [/\btts\b/gi, 'T-T-S'],
+  [/\bhud\b/gi, 'H-U-D'],
+  [/\bjson\b/gi, 'Ji-zone'],
+  [/\byaml\b/gi, 'Ya-meul'],
+];
+
+export function normalizeTextForSpeech(rawText: string, lang = 'fr-FR'): string {
+  let clean = rawText
+    .replace(/```[\s\S]*?```/g, ' bloc de code ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*_~#>]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (lang.toLowerCase().startsWith('fr')) {
+    for (const [pattern, replacement] of FR_PRONUNCIATION_RULES) {
+      clean = clean.replace(pattern, replacement);
+    }
+  }
+  return clean;
+}
+
+export function selectBestMaleVoice(
+  voices: SpeechSynthesisVoice[],
+  targetLang: string,
+): SpeechSynthesisVoice | undefined {
+  if (!voices.length) return undefined;
+  const langPrefix = targetLang.split('-')[0].toLowerCase();
+  const langMatches = voices.filter((v) => v.lang.toLowerCase().startsWith(langPrefix));
+  const pool = langMatches.length > 0 ? langMatches : voices;
+
+  const maleHints = /(thomas|paul|henri|daniel|david|mark|george|claude|antoine|nicolas|lucas|male|homme)/i;
+  const femaleHints = /(hortense|julie|am[eé]lie|denise|audrey|celine|c[eé]line|marie|zira|samantha|victoria|female|femme)/i;
+
+  return (
+    pool.find((v) => maleHints.test(v.name) && !femaleHints.test(v.name)) ||
+    pool.find((v) => !femaleHints.test(v.name)) ||
+    pool[0]
+  );
+}
+
+export interface TelemetryAlertInput {
+  cpu?: { percent?: number | null; temp_c?: number | null };
+  ram?: { percent?: number | null };
+  gpu?: { temp_c?: number | null; load_percent?: number | null };
+  battery?: { percent?: number | null; plugged?: boolean | null } | null;
+  disks?: Array<{ mount?: string; percent?: number | null }>;
+}
+
+export function evaluateTelemetryAlerts(
+  hostTelemetry?: TelemetryAlertInput | null,
+  clientBattery?: { percent?: number | null; plugged?: boolean | null } | null,
+): string[] {
+  const alerts: string[] = [];
+  if (hostTelemetry?.cpu?.percent != null && hostTelemetry.cpu.percent >= 90) {
+    alerts.push(`CPU critique à ${hostTelemetry.cpu.percent}%`);
+  }
+  if (hostTelemetry?.ram?.percent != null && hostTelemetry.ram.percent >= 92) {
+    alerts.push(`Mémoire RAM critique à ${hostTelemetry.ram.percent}%`);
+  }
+  const maxTemp = Math.max(hostTelemetry?.cpu?.temp_c ?? 0, hostTelemetry?.gpu?.temp_c ?? 0);
+  if (maxTemp >= 85) {
+    alerts.push(`Température matérielle élevée (${maxTemp}°C)`);
+  }
+  const bat = clientBattery ?? hostTelemetry?.battery;
+  if (bat && bat.percent != null && bat.percent <= 15 && !bat.plugged) {
+    alerts.push(`Batterie critique à ${bat.percent}% (non branchée)`);
+  }
+  const fullDisk = hostTelemetry?.disks?.find((d) => (d.percent ?? 0) >= 92);
+  if (fullDisk) {
+    alerts.push(`Disque ${fullDisk.mount || ''} presque plein (${fullDisk.percent}%)`);
+  }
+  return alerts;
+}
+
 export function buildPersonalizedSystemPrompt(
   basePrompt: string,
   prefs?: Partial<CopernicPreferences>,
   memories: ImportedMemoryProfile[] = [],
   skills: CopernicSkill[] = [],
   mcps: McpServerConfig[] = [],
+  telemetryAlerts: string[] = [],
 ): string {
   const title = (prefs?.userTitle || 'Patron').trim();
   const langMap: Record<string, string> = {
@@ -226,7 +329,11 @@ export function buildPersonalizedSystemPrompt(
   };
   const langLabel = langMap[prefs?.language || 'fr-FR'] || 'français';
 
-  let out = `${basePrompt}\n\nConsignes utilisateur : Adresse-toi à l'utilisateur en l'appelant "${title}". Réponds toujours en ${langLabel}, de façon claire et naturelle pour la synthèse vocale.`;
+  let out = `${basePrompt}\n\nConsignes utilisateur : Adresse-toi à l'utilisateur en l'appelant "${title}". Réponds toujours en ${langLabel}, avec un ton posé, clair et naturel pour la synthèse vocale.\nRègle Télémétrie : Ne lis et ne mentionne JAMAIS les statistiques matérielles (CPU, RAM, GPU, batterie, disque, réseau) dans tes réponses, SAUF si ${title} te les demande explicitement OU s'il existe une alerte critique signalée ci-dessous.`;
+
+  if (telemetryAlerts.length > 0) {
+    out += `\n\nAlertes matérielles critiques détectées :\n${telemetryAlerts.map((a) => `- ${a}`).join('\n')}\nPréviens brièvement ${title} de ces anomalies critiques.`;
+  }
 
   if (memories.length > 0) {
     const memText = memories
@@ -403,42 +510,42 @@ export function computeOrbDynamics(state: OrbState, audioLevel: number): {
   switch (state) {
     case 'listening':
       return {
-        waveAmplitude: 0.14 + clamped * 0.34,
-        waveSpeed: 1.8 + clamped * 1.4,
-        rotationSpeed: 0.18,
-        pointSizeScale: 1.08 + clamped * 0.3,
-        expansion: 1.0 - clamped * 0.06 + clamped * 0.12,
+        waveAmplitude: 0.14 + clamped * 0.20,
+        waveSpeed: 1.05 + clamped * 0.55,
+        rotationSpeed: 0.14,
+        pointSizeScale: 1.05 + clamped * 0.22,
+        expansion: 1.0 + clamped * 0.08,
       };
     case 'thinking':
       return {
-        waveAmplitude: 0.26,
-        waveSpeed: 3.4,
-        rotationSpeed: 0.55,
-        pointSizeScale: 1.22,
-        expansion: 0.96,
+        waveAmplitude: 0.20,
+        waveSpeed: 1.75,
+        rotationSpeed: 0.28,
+        pointSizeScale: 1.14,
+        expansion: 0.98,
       };
     case 'speaking':
       return {
-        waveAmplitude: 0.22 + clamped * 0.38,
-        waveSpeed: 2.6 + clamped * 2.2,
-        rotationSpeed: 0.28,
-        pointSizeScale: 1.15 + clamped * 0.35,
-        expansion: 1.04 + clamped * 0.14,
+        waveAmplitude: 0.16 + clamped * 0.13,
+        waveSpeed: 0.95 + clamped * 0.35,
+        rotationSpeed: 0.13,
+        pointSizeScale: 1.05 + clamped * 0.15,
+        expansion: 1.01 + clamped * 0.06,
       };
     case 'call':
       return {
-        waveAmplitude: 0.2 + clamped * 0.28,
-        waveSpeed: 2.4,
-        rotationSpeed: 0.36,
-        pointSizeScale: 1.25,
-        expansion: 1.06,
+        waveAmplitude: 0.17 + clamped * 0.15,
+        waveSpeed: 1.15,
+        rotationSpeed: 0.20,
+        pointSizeScale: 1.15,
+        expansion: 1.03,
       };
     case 'idle':
     default:
       return {
-        waveAmplitude: 0.16,
-        waveSpeed: 0.85,
-        rotationSpeed: 0.12,
+        waveAmplitude: 0.14,
+        waveSpeed: 0.65,
+        rotationSpeed: 0.10,
         pointSizeScale: 1.0,
         expansion: 1.0,
       };

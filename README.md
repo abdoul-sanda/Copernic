@@ -111,6 +111,13 @@ Options disponibles de `setup.ps1` :
 Double-cliquez sur **`start-copernic.bat`** (ou utilisez le raccourci global **`Ctrl + Espace`** une fois lancé).
 
 ### Appairage Android par QR Code
-1. Cliquez sur **« Connecter mon téléphone (QR Code) »** dans le coin inférieur droit du HUD.
+1. Ouvrez **Paramètres → Téléphone & QR** dans l'interface HUD.
 2. Scannez le QR Code depuis votre smartphone Android pour ouvrir la page de téléchargement locale de `copernic-companion.apk` et injecter automatiquement l'IP locale, l'adresse MAC Bluetooth et le jeton sécurisé.
-3. En cas de perte de réseau Wi-Fi, l'application mobile bascule automatiquement sur le canal **Bluetooth RFCOMM**.
+3. En cas de perte de réseau Wi-Fi, l'application mobile bascule automatiquement sur le canal **Bluetooth RFCOMM**, et permet les appels vocaux bidirectionnels PC ↔ Android.
+
+### Synthèse vocale posée, lexique phonétique & Télémétrie intelligente
+- **Voix masculine posée par défaut :** Copernic utilise `Charon` (Gemini Neural TTS) ou une voix masculine SAPI5 ralentie (`0.90x`, hauteur `0.85`), avec importation optionnelle de votre propre échantillon vocal dans **Paramètres → Général & Voix**.
+- **Lexique phonétique intégré :** Les termes techniques anglais (`OpenCode`, `GitHub`, `Bluetooth`, `WebRTC`, `FastAPI`, `PowerShell`, etc.) sont automatiquement normalisés pour une prononciation naturelle en français.
+- **Télémétrie silencieuse :** Copernic ne lit jamais vos métriques matérielles à voix haute sauf si vous les demandez ou si un seuil critique est atteint (CPU ≥ 90 %, RAM ≥ 92 %, Température ≥ 85 °C, Batterie ≤ 15 % débranchée ou Disque ≥ 92 %).
+- **Compatibilité Windows 11 :** `setup.ps1` gère automatiquement l'élévation UAC dans le dossier du projet, Node.js 24 / npm 11, Python 3.11–3.13 (avec installation graduelle des paquets natifs optionnels) et l'ouverture des ports `3000` et `8765–8767`.
+

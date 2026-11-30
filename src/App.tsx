@@ -14,16 +14,20 @@ import {
   CopernicPreferences,
   DEFAULT_PREFERENCES,
   detectWakeWord,
+  evaluateTelemetryAlerts,
   ImportedMemoryProfile,
   ImportedVoiceProfile,
   MULTI_API_PROVIDERS,
+  normalizeTextForSpeech,
   OrbPaletteMode,
   OrbState,
   ProviderId,
+  selectBestMaleVoice,
 } from './utils/copernicEngine';
 import { ClientDeviceTelemetry, collectClientDeviceTelemetry } from './utils/deviceTelemetry';
 
 const PREFS_STORAGE_KEY = 'copernic_user_preferences';
+const VOICE_PRESET_V2_FLAG = 'copernic_voice_preset_v2';
 const LOCAL_BRIDGE_STORAGE_KEY = 'copernic_local_windows_bridge';
 
 const INITIAL_EXTENSIONS: CopernicExtensionsState = {
@@ -79,7 +83,19 @@ export default function App() {
   const [preferences, setPreferences] = useState<CopernicPreferences>(() => {
     try {
       const saved = localStorage.getItem(PREFS_STORAGE_KEY);
-      if (saved) return { ...DEFAULT_PREFERENCES, ...JSON.parse(saved) };
+      const parsed = saved ? { ...DEFAULT_PREFERENCES, ...JSON.parse(saved) } : { ...DEFAULT_PREFERENCES };
+      if (!localStorage.getItem(VOICE_PRESET_V2_FLAG)) {
+        const migrated: CopernicPreferences = {
+          ...parsed,
+          prebuiltVoice: 'Charon',
+          voiceRate: 0.90,
+          voicePitch: 0.85,
+        };
+        localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(migrated));
+        localStorage.setItem(VOICE_PRESET_V2_FLAG, '1');
+        return migrated;
+      }
+      return parsed;
     } catch {
       // ignore malformed storage
     }
@@ -127,6 +143,8 @@ export default function App() {
   const speechRecRef = useRef<{ stop?: () => void } | null>(null);
   const activeTtsAudioRef = useRef<HTMLAudioElement | null>(null);
   const ttsAmpTimerRef = useRef<number>(0);
+  const criticalStreakRef = useRef<number>(0);
+  const lastCriticalSpokenAtRef = useRef<number>(0);
 
   const updatePreferences = useCallback((patch: Partial<CopernicPreferences>) => {
     setPreferences((prev) => {
@@ -239,7 +257,8 @@ export default function App() {
       }
       try {
         window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(text);
+        const normalizedText = normalizeTextForSpeech(text, targetLang);
+        const utter = new SpeechSynthesisUtterance(normalizedText || text);
         utter.lang = targetLang;
         utter.rate = rateOverride ?? preferences.voiceRate;
         utter.pitch = pitchOverride ?? preferences.voicePitch;
@@ -248,18 +267,17 @@ export default function App() {
           const match = voices.find((v) => v.name === preferences.voiceName);
           if (match) utter.voice = match;
         } else {
-          const langPrefix = targetLang.split('-')[0].toLowerCase();
-          const langMatch = voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix));
-          if (langMatch) utter.voice = langMatch;
+          const maleMatch = selectBestMaleVoice(voices, targetLang);
+          if (maleMatch) utter.voice = maleMatch;
         }
         let ampTimer = 0;
         utter.onstart = () => {
           setOrbState('speaking');
           let phase = 0;
           ampTimer = window.setInterval(() => {
-            phase += 0.35;
-            setAudioLevel(0.3 + 0.55 * Math.abs(Math.sin(phase) * Math.cos(phase * 0.43)));
-          }, 55);
+            phase += 0.14;
+            setAudioLevel(0.22 + 0.32 * (0.5 + 0.5 * Math.sin(phase)));
+          }, 60);
         };
         const finish = () => {
           window.clearInterval(ampTimer);
@@ -296,50 +314,50 @@ export default function App() {
       const targetLang = options?.langOverride || preferences.language;
       const activeImportedVoice = importedVoices.find((v) => v.id === preferences.importedVoiceId);
 
-      // If user imported and selected a custom voice, synthesize with Gemini 3.8 TTS Voice Design first
-      if (activeImportedVoice) {
-        try {
-          setOrbState('speaking');
-          const res = await safeFetchJson<{
-            ok?: boolean;
-            audioBase64?: string;
-            mimeType?: string;
-            fallback?: boolean;
-          }>('/api/tts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text,
-              voiceId: activeImportedVoice.id,
-              lang: targetLang,
-            }),
-          });
-          if (res.ok && res.data.ok && res.data.audioBase64) {
-            const audio = new Audio(
-              `data:${res.data.mimeType || 'audio/wav'};base64,${res.data.audioBase64}`,
-            );
-            activeTtsAudioRef.current = audio;
-            let phase = 0;
-            ttsAmpTimerRef.current = window.setInterval(() => {
-              phase += 0.38;
-              setAudioLevel(0.32 + 0.56 * Math.abs(Math.sin(phase) * Math.cos(phase * 0.41)));
-            }, 55);
-            const cleanupAudio = () => {
-              window.clearInterval(ttsAmpTimerRef.current);
-              ttsAmpTimerRef.current = 0;
-              activeTtsAudioRef.current = null;
-              setAudioLevel(0);
-              setOrbState(targetNextState);
-              options?.onDone?.();
-            };
-            audio.onended = cleanupAudio;
-            audio.onerror = cleanupAudio;
-            await audio.play();
-            return;
-          }
-        } catch {
-          // Fall back cleanly to tuned browser speech synthesis
+      // Synthesize with calm, unhurried male Gemini 3.8 Neural TTS by default (or imported voice profile)
+      try {
+        setOrbState('speaking');
+        const res = await safeFetchJson<{
+          ok?: boolean;
+          audioBase64?: string;
+          mimeType?: string;
+          fallback?: boolean;
+        }>('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text,
+            voiceId: activeImportedVoice?.id || undefined,
+            prebuiltVoice: activeImportedVoice?.prebuiltMatch || preferences.prebuiltVoice || 'Charon',
+            lang: targetLang,
+          }),
+        });
+        if (res.ok && res.data.ok && res.data.audioBase64) {
+          const audio = new Audio(
+            `data:${res.data.mimeType || 'audio/wav'};base64,${res.data.audioBase64}`,
+          );
+          audio.playbackRate = Math.max(0.8, Math.min(1.15, (preferences.voiceRate / 0.90) * 0.96));
+          activeTtsAudioRef.current = audio;
+          let phase = 0;
+          ttsAmpTimerRef.current = window.setInterval(() => {
+            phase += 0.14;
+            setAudioLevel(0.22 + 0.32 * (0.5 + 0.5 * Math.sin(phase)));
+          }, 60);
+          const cleanupAudio = () => {
+            window.clearInterval(ttsAmpTimerRef.current);
+            ttsAmpTimerRef.current = 0;
+            activeTtsAudioRef.current = null;
+            setAudioLevel(0);
+            setOrbState(targetNextState);
+            options?.onDone?.();
+          };
+          audio.onended = cleanupAudio;
+          audio.onerror = cleanupAudio;
+          await audio.play();
+          return;
         }
+      } catch {
+        // Fall back cleanly to tuned browser speech synthesis with phonetic lexicon
       }
 
       speakWithBrowserFallback(
@@ -356,6 +374,8 @@ export default function App() {
       importedVoices,
       preferences.importedVoiceId,
       preferences.language,
+      preferences.prebuiltVoice,
+      preferences.voiceRate,
       speakWithBrowserFallback,
       stopActivePlayback,
     ],
@@ -542,6 +562,26 @@ export default function App() {
     pushNotification,
     speakResponse,
   ]);
+
+  // Proactive watchdog: only speaks/alerts on genuinely critical sustained metrics (CPU >= 90%, RAM >= 92%, etc.)
+  useEffect(() => {
+    if (!telemetry && !clientTelemetry) return;
+    const alerts = evaluateTelemetryAlerts(telemetry, clientTelemetry?.battery ?? null);
+    if (alerts.length === 0) {
+      criticalStreakRef.current = 0;
+      return;
+    }
+    criticalStreakRef.current += 1;
+    const now = Date.now();
+    if (criticalStreakRef.current >= 2 && now - lastCriticalSpokenAtRef.current > 5 * 60 * 1000) {
+      lastCriticalSpokenAtRef.current = now;
+      const summary = alerts.join(', ');
+      pushNotification('Alerte matérielle critique', summary);
+      if (orbState === 'idle' && !isBusy) {
+        speakResponse(`${preferences.userTitle}, attention : ${summary}.`);
+      }
+    }
+  }, [clientTelemetry, isBusy, orbState, preferences.userTitle, pushNotification, speakResponse, telemetry]);
 
   useEffect(() => {
     return () => {

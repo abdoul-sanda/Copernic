@@ -10,6 +10,7 @@ import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import {
   buildPersonalizedSystemPrompt,
+  evaluateTelemetryAlerts,
   extractMemorySummary,
   MULTI_API_PROVIDERS,
   parseAgentFile,
@@ -615,10 +616,11 @@ async function startServer() {
     const rawBuffer = Buffer.from(base64Data, 'base64');
     fs.writeFileSync(path.join(VOICES_DIR, storedName), rawBuffer);
 
-    let stylePrompt = 'Clear, calm, articulate personal assistant voice';
+    let stylePrompt =
+      'Calm, deep, composed, unhurried male voice with warm authority and clear bilingual technical pronunciation';
     let prebuiltMatch: GeminiPrebuiltVoice = 'Charon';
-    let suggestedPitch = 1.0;
-    let suggestedRate = 1.02;
+    let suggestedPitch = 0.86;
+    let suggestedRate = 0.90;
 
     const geminiKey = getKeyForEnv('GEMINI_API_KEY');
     if (geminiKey && audioMime.startsWith('audio/')) {
@@ -691,11 +693,21 @@ async function startServer() {
   });
 
   app.post('/api/tts', async (req, res) => {
-    const { text, voiceId } = req.body || {};
+    const { text, voiceId, prebuiltVoice, lang } = req.body || {};
     if (!text || typeof text !== 'string') {
       return res.status(400).json({ ok: false, error: 'Texte requis' });
     }
-    const voiceProfile = loadVoicesFromDisk().find((v) => v.id === voiceId);
+    const voiceProfile = voiceId ? loadVoicesFromDisk().find((v) => v.id === voiceId) : undefined;
+    const allowedVoices: GeminiPrebuiltVoice[] = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr', 'Orus'];
+    const selectedPrebuilt: GeminiPrebuiltVoice =
+      voiceProfile?.prebuiltMatch ||
+      (allowedVoices.includes(prebuiltVoice) ? prebuiltVoice : 'Charon');
+
+    const targetLang = typeof lang === 'string' && lang.trim() ? lang.trim() : 'fr-FR';
+    const defaultMaleStyle = targetLang.toLowerCase().startsWith('en')
+      ? 'Calm, deep, composed, unhurried male voice with warm authority and a steady, measured pace.'
+      : 'Calm, deep, composed, unhurried male voice speaking natural French with warm authority, steady slow-medium pace, and authentic English pronunciation for technical terms like OpenCode, GitHub, Bluetooth, WebRTC, TypeScript, and API.';
+
     const geminiKey = getKeyForEnv('GEMINI_API_KEY');
     if (!geminiKey) {
       return res.json({ ok: false, fallback: true, error: 'GEMINI_API_KEY manquante pour TTS neural' });
@@ -710,9 +722,7 @@ async function startServer() {
             parts: [
               {
                 text,
-                ...(voiceProfile?.stylePrompt
-                  ? { speechMetadata: { style: voiceProfile.stylePrompt } }
-                  : {}),
+                speechMetadata: { style: voiceProfile?.stylePrompt || defaultMaleStyle },
               },
             ],
           },
@@ -721,7 +731,7 @@ async function startServer() {
           responseModalities: ['AUDIO'],
           speechConfig: {
             voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: voiceProfile?.prebuiltMatch || 'Charon' },
+              prebuiltVoiceConfig: { voiceName: selectedPrebuilt },
             },
           },
         },
@@ -730,7 +740,7 @@ async function startServer() {
       if (!base64Audio) {
         return res.json({ ok: false, fallback: true, error: 'Aucun flux audio renvoyé' });
       }
-      return res.json({ ok: true, audioBase64: base64Audio, mimeType: 'audio/wav' });
+      return res.json({ ok: true, audioBase64: base64Audio, mimeType: 'audio/wav', voiceUsed: selectedPrebuilt });
     } catch (err) {
       return res.json({ ok: false, fallback: true, error: (err as Error).message });
     }
@@ -830,33 +840,67 @@ async function startServer() {
       });
     }
 
+    const hostTelemetry = sampleHostTelemetry();
+    const telemetryAlerts = evaluateTelemetryAlerts(hostTelemetry);
+    const askedAboutTelemetry = /\b(cpu|ram|gpu|batterie|disque|temp[eé]rature|t[eé]l[eé]m[eé]trie|mat[eé]riel|statut\s+syst[eè]me|etat\s+syst[eè]me|état\s+syst[eè]me)\b/i.test(
+      prompt,
+    );
+
     if (!apiKey) {
-      const telemetry = sampleHostTelemetry();
+      const telemetryClause =
+        telemetryAlerts.length > 0
+          ? ` Alerte matérielle détectée : ${telemetryAlerts.join(' ; ')}.`
+          : askedAboutTelemetry
+            ? ` État hôte : CPU ${hostTelemetry.cpu.percent}%, RAM ${hostTelemetry.ram.used_gb}/${hostTelemetry.ram.total_gb} Go.`
+            : '';
       return res.json({
         agentId: routedAgent?.id || 'orchestrator-core',
         agent: routedAgent?.name || 'orchestrator-core',
         provider: activeProvider,
         model: activeModel,
         simulated: true,
-        text: `${userTitle}, requête routée vers ${routedAgent?.name || 'Copernic'} (${activeProvider} · ${activeModel}). État hôte : CPU ${telemetry.cpu.percent}%, RAM ${telemetry.ram.used_gb}/${telemetry.ram.total_gb} Go. Configurez ${cfg.envKey} dans Paramètres > Services & Clés API pour activer les réponses LLM distantes.`,
+        text: `${userTitle}, requête routée vers ${routedAgent?.name || 'Copernic'} (${activeProvider} · ${activeModel}).${telemetryClause} Configurez ${cfg.envKey} dans Paramètres > Services & Clés API pour activer les réponses LLM complètes.`,
       });
     }
 
     try {
       const baseSys = routedAgent?.system_prompt || 'Tu es Copernic, assistant personnel Windows concis.';
-      const sysPrompt = buildPersonalizedSystemPrompt(baseSys, prefs, activeMemories, activeSkills, activeMcps);
+      const sysPrompt = buildPersonalizedSystemPrompt(
+        baseSys,
+        prefs,
+        activeMemories,
+        activeSkills,
+        activeMcps,
+        telemetryAlerts,
+      );
       if (activeProvider === 'google') {
         const ai = new GoogleGenAI({ apiKey });
-        const resp = await ai.models.generateContent({
-          model: activeModel,
-          contents: prompt,
-          config: { systemInstruction: sysPrompt },
-        });
+        let usedModel = activeModel;
+        let resp;
+        try {
+          resp = await ai.models.generateContent({
+            model: usedModel,
+            contents: prompt,
+            config: { systemInstruction: sysPrompt },
+          });
+        } catch (primaryErr) {
+          const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+          if (usedModel === 'gemini-4-hydrogen' && /(503|UNAVAILABLE|high demand)/i.test(msg)) {
+            usedModel = 'gemini-3.1-flash-lite';
+            resp = await ai.models.generateContent({
+              model: usedModel,
+              contents: prompt,
+              config: { systemInstruction: sysPrompt },
+            });
+          } else {
+            throw primaryErr;
+          }
+        }
         return res.json({
           agentId: routedAgent?.id || 'orchestrator-core',
           agent: routedAgent?.name || 'orchestrator-core',
           provider: activeProvider,
-          model: activeModel,
+          model: usedModel,
           text: resp.text || '',
         });
       }

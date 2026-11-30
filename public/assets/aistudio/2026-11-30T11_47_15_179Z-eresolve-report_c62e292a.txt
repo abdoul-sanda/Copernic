@@ -1,0 +1,16 @@
+'Log files:
+C:\Users\biosa\AppData\Local\npm-cache\_logs\2026-11-30T11_47_15_179Z-debug-0.log
+
+# npm resolution error report
+
+While resolving: copernic-desktop-hud@1.0.0
+Found: vite@6.4.6
+node_modules/vite
+  dev vite@"^6.0.0" from the root project
+
+Could not resolve dependency:
+peer vite@"^8.0.0" from @vitejs/plugin-react@6.3.0
+node_modules/@vitejs/plugin-react
+  dev @vitejs/plugin-react@"^6.1.1" from the root project
+
+Fix the upstream dependency conflict, or retry this command with --force or --legacy-peer-deps to accept an incorrect (and potentially broken) dependency resolution.

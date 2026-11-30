@@ -40,6 +40,7 @@ import {
   CopernicPreferences,
   CopernicSkill,
   ExternalServiceConfig,
+  GeminiPrebuiltVoice,
   ImportedMemoryProfile,
   ImportedVoiceProfile,
   McpServerConfig,
@@ -728,8 +729,32 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                 </div>
 
                 <div className="space-y-1.5">
+                  <label htmlFor="pref-prebuilt-voice" className="block text-xs font-medium text-slate-300">
+                    Voix masculine posée / Timbre neural par défaut (Gemini TTS)
+                  </label>
+                  <select
+                    id="pref-prebuilt-voice"
+                    value={preferences.prebuiltVoice || 'Charon'}
+                    onChange={(e) =>
+                      onUpdatePreferences({ prebuiltVoice: e.target.value as GeminiPrebuiltVoice })
+                    }
+                    className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  >
+                    <option value="Charon">Charon — Masculine posée, grave &amp; calme (Recommandée)</option>
+                    <option value="Orus">Orus — Masculine claire &amp; posée</option>
+                    <option value="Fenrir">Fenrir — Masculine profonde &amp; autoritaire</option>
+                    <option value="Puck">Puck — Masculine dynamique</option>
+                    <option value="Kore">Kore — Féminine posée</option>
+                    <option value="Zephyr">Zephyr — Neutre douce</option>
+                  </select>
+                  <p className="text-[11px] text-slate-400">
+                    Dictionnaire phonétique actif : prononce naturellement <span className="font-mono text-white">OpenCode</span>, <span className="font-mono text-white">GitHub</span>, <span className="font-mono text-white">Bluetooth</span>, <span className="font-mono text-white">WebRTC</span>, etc.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
                   <label htmlFor="pref-voice-name" className="block text-xs font-medium text-slate-300">
-                    Voix système de secours (Windows SAPI5 / Navigateur)
+                    Voix système de secours (Windows SAPI5 / Navigateur hors-ligne)
                   </label>
                   <select
                     id="pref-voice-name"
@@ -737,7 +762,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                     onChange={(e) => onUpdatePreferences({ voiceName: e.target.value })}
                     className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
                   >
-                    <option value="">Voix automatique selon la langue</option>
+                    <option value="">Voix masculine automatique selon la langue</option>
                     {availableVoices.map((v) => (
                       <option key={v.name} value={v.name}>
                         {v.name} ({v.lang})
@@ -749,14 +774,14 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-1.5">
                     <div className="flex justify-between text-xs">
-                      <label htmlFor="pref-voice-rate" className="text-slate-300">Vitesse</label>
+                      <label htmlFor="pref-voice-rate" className="text-slate-300">Cadence (Posée = 0.90x)</label>
                       <span className="font-mono text-cyan-300">{preferences.voiceRate.toFixed(2)}x</span>
                     </div>
                     <input
                       id="pref-voice-rate"
                       type="range"
-                      min="0.7"
-                      max="1.5"
+                      min="0.70"
+                      max="1.30"
                       step="0.05"
                       value={preferences.voiceRate}
                       onChange={(e) => onUpdatePreferences({ voiceRate: parseFloat(e.target.value) })}
@@ -765,14 +790,14 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                   </div>
                   <div className="space-y-1.5">
                     <div className="flex justify-between text-xs">
-                      <label htmlFor="pref-voice-pitch" className="text-slate-300">Hauteur (Pitch)</label>
+                      <label htmlFor="pref-voice-pitch" className="text-slate-300">Hauteur (Grave = 0.85)</label>
                       <span className="font-mono text-cyan-300">{preferences.voicePitch.toFixed(2)}</span>
                     </div>
                     <input
                       id="pref-voice-pitch"
                       type="range"
-                      min="0.7"
-                      max="1.3"
+                      min="0.65"
+                      max="1.25"
                       step="0.05"
                       value={preferences.voicePitch}
                       onChange={(e) => onUpdatePreferences({ voicePitch: parseFloat(e.target.value) })}

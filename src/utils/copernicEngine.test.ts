@@ -4,8 +4,11 @@ import {
   buildPersonalizedSystemPrompt,
   cleanGpuRendererName,
   computeOrbDynamics,
+  DEFAULT_PREFERENCES,
   detectWakeWord,
+  evaluateTelemetryAlerts,
   extractMemorySummary,
+  normalizeTextForSpeech,
   parseAgentFile,
   routePromptToAgent,
 } from './copernicEngine';
@@ -75,15 +78,16 @@ test('detectWakeWord matches Copernic across casing and punctuation', () => {
   assert.equal(detectWakeWord('Ouvre le dossier documents'), false);
 });
 
-test('computeOrbDynamics increases wave speed when thinking or speaking', () => {
+test('computeOrbDynamics keeps speaking smooth and calm while thinking accelerates', () => {
   const idle = computeOrbDynamics('idle', 0);
   const thinking = computeOrbDynamics('thinking', 0);
   const speaking = computeOrbDynamics('speaking', 0.8);
   assert.ok(thinking.waveSpeed > idle.waveSpeed);
   assert.ok(speaking.waveAmplitude > idle.waveAmplitude);
+  assert.ok(speaking.waveSpeed <= 1.35, 'speaking waveSpeed should stay smooth and unhurried');
 });
 
-test('buildPersonalizedSystemPrompt injects userTitle, language, memories, skills, and MCPs', () => {
+test('buildPersonalizedSystemPrompt injects userTitle, language, memories, skills, MCPs, and telemetry rule', () => {
   const mem = extractMemorySummary(
     'chatgpt.json',
     JSON.stringify([{ role: 'user', content: 'Je développe sous Windows avec Python et TypeScript.' }]),
@@ -103,6 +107,47 @@ test('buildPersonalizedSystemPrompt injects userTitle, language, memories, skill
   assert.ok(prompt.includes('Python'));
   assert.ok(prompt.includes('Audit Secu'));
   assert.ok(prompt.includes('GitHub MCP'));
+  assert.ok(prompt.includes('Règle Télémétrie'));
+  assert.equal(prompt.includes('Alertes matérielles critiques'), false);
+
+  const alertPrompt = buildPersonalizedSystemPrompt('Base.', { userTitle: 'Patron' }, [], [], [], ['CPU critique à 97%']);
+  assert.ok(alertPrompt.includes('CPU critique à 97%'));
+});
+
+test('normalizeTextForSpeech converts English tech terms for natural French TTS pronunciation', () => {
+  const normalized = normalizeTextForSpeech('Lance **OpenCode** sur `GitHub` via Bluetooth et WebRTC.', 'fr-FR');
+  assert.ok(normalized.includes('Opène Code'));
+  assert.ok(normalized.includes('Guite-heub'));
+  assert.ok(normalized.includes('Bloutouf'));
+  assert.ok(normalized.includes('Web R-T-C'));
+  assert.equal(normalized.includes('**'), false);
+});
+
+test('evaluateTelemetryAlerts stays silent on normal telemetry and fires only on critical metrics', () => {
+  assert.deepEqual(
+    evaluateTelemetryAlerts(
+      { cpu: { percent: 28, temp_c: 54 }, ram: { percent: 45 }, battery: { percent: 76, plugged: false } },
+      null,
+    ),
+    [],
+  );
+
+  const critical = evaluateTelemetryAlerts(
+    {
+      cpu: { percent: 96, temp_c: 88 },
+      ram: { percent: 94 },
+      disks: [{ mount: 'C:\\', percent: 95 }],
+    },
+    { percent: 12, plugged: false },
+  );
+  assert.equal(critical.length, 5);
+  assert.ok(critical[0].includes('CPU critique'));
+});
+
+test('DEFAULT_PREFERENCES uses calm unhurried male voice Charon', () => {
+  assert.equal(DEFAULT_PREFERENCES.prebuiltVoice, 'Charon');
+  assert.ok(DEFAULT_PREFERENCES.voiceRate <= 0.92);
+  assert.ok(DEFAULT_PREFERENCES.voicePitch <= 0.9);
 });
 
 test('cleanGpuRendererName extracts real GPU model from ANGLE strings', () => {

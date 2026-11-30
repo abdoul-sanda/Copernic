@@ -1,6 +1,7 @@
 import json
 import os
 import queue
+import re
 import threading
 import time
 from pathlib import Path
@@ -12,12 +13,50 @@ import pyttsx3
 VOICES_DIR = Path(__file__).resolve().parent / "data" / "voices"
 VOICES_INDEX = VOICES_DIR / "voices.json"
 
+FR_PRONUNCIATION_RULES = [
+    (re.compile(r"\bopencode\b", re.IGNORECASE), "Opène Code"),
+    (re.compile(r"\bopenai\b", re.IGNORECASE), "Opène A-I"),
+    (re.compile(r"\bopenrouter\b", re.IGNORECASE), "Opène Routeur"),
+    (re.compile(r"\bchatgpt\b", re.IGNORECASE), "Tchat G-P-T"),
+    (re.compile(r"\bdeepseek\b", re.IGNORECASE), "Dipe-sik"),
+    (re.compile(r"\bgithub\b", re.IGNORECASE), "Guite-heub"),
+    (re.compile(r"\bbluetooth\b", re.IGNORECASE), "Bloutouf"),
+    (re.compile(r"\bwi-?fi\b", re.IGNORECASE), "Waï-faï"),
+    (re.compile(r"\bwebrtc\b", re.IGNORECASE), "Web R-T-C"),
+    (re.compile(r"\bfastapi\b", re.IGNORECASE), "Fast A-P-I"),
+    (re.compile(r"\btypescript\b", re.IGNORECASE), "Taïpe-script"),
+    (re.compile(r"\bpowershell\b", re.IGNORECASE), "Pawer-shell"),
+    (re.compile(r"\bmcp\b", re.IGNORECASE), "M-C-P"),
+    (re.compile(r"\bapi\b", re.IGNORECASE), "A-P-I"),
+    (re.compile(r"\bcli\b", re.IGNORECASE), "C-L-I"),
+    (re.compile(r"\bcpu\b", re.IGNORECASE), "C-P-U"),
+    (re.compile(r"\bgpu\b", re.IGNORECASE), "G-P-U"),
+    (re.compile(r"\bvram\b", re.IGNORECASE), "V-RAM"),
+    (re.compile(r"\buac\b", re.IGNORECASE), "U-A-C"),
+    (re.compile(r"\bllm\b", re.IGNORECASE), "L-L-M"),
+    (re.compile(r"\btts\b", re.IGNORECASE), "T-T-S"),
+    (re.compile(r"\bhud\b", re.IGNORECASE), "H-U-D"),
+    (re.compile(r"\bjson\b", re.IGNORECASE), "Ji-zone"),
+    (re.compile(r"\byaml\b", re.IGNORECASE), "Ya-meul"),
+]
+
+
+def normalize_text_for_speech_fr(raw_text: str) -> str:
+    clean = re.sub(r"```[\s\S]*?```", " bloc de code ", raw_text)
+    clean = re.sub(r"`([^`]+)`", r"\1", clean)
+    clean = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", clean)
+    clean = re.sub(r"[*_~#>]+", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    for pattern, repl in FR_PRONUNCIATION_RULES:
+        clean = pattern.sub(repl, clean)
+    return clean
+
 
 class VoiceEngine:
     def __init__(self, on_amplitude: Optional[Callable[[float, str], None]] = None):
         self.on_amplitude = on_amplitude
         self.wake_word = os.getenv("COPERNIC_WAKE_WORD", "copernic").lower()
-        self.rate = 175
+        self.rate = 148
         self.volume = 1.0
         self.voice_id: Optional[str] = None
         self.imported_voice_path: Optional[str] = None
@@ -77,14 +116,33 @@ class VoiceEngine:
         except Exception:
             return []
 
-    def configure(self, voice_id: Optional[str] = None, rate: int = 175, volume: float = 1.0) -> None:
+    def configure(self, voice_id: Optional[str] = None, rate: int = 148, volume: float = 1.0) -> None:
         self.voice_id = voice_id
-        self.rate = max(90, min(300, int(rate)))
+        self.rate = max(90, min(240, int(rate)))
         self.volume = max(0.0, min(1.0, float(volume)))
 
     def speak(self, text: str) -> None:
         if text.strip():
             self._tts_queue.put(text)
+
+    def _pick_calm_male_voice(self, engine: Any) -> Optional[str]:
+        try:
+            voices = engine.getProperty("voices") or []
+            fr_voices = [v for v in voices if "fr" in (getattr(v, "id", "") + " " + getattr(v, "name", "")).lower() or "french" in getattr(v, "name", "").lower()]
+            pool = fr_voices or voices
+            male_hints = ("paul", "thomas", "henri", "daniel", "david", "claude", "male")
+            female_hints = ("hortense", "julie", "amelie", "denise", "zira", "female")
+            for v in pool:
+                name_l = getattr(v, "name", "").lower()
+                if any(h in name_l for h in male_hints) and not any(f in name_l for f in female_hints):
+                    return v.id
+            for v in pool:
+                name_l = getattr(v, "name", "").lower()
+                if not any(f in name_l for f in female_hints):
+                    return v.id
+            return pool[0].id if pool else None
+        except Exception:
+            return None
 
     def _tts_worker(self) -> None:
         while True:
@@ -93,25 +151,25 @@ class VoiceEngine:
                 engine = pyttsx3.init()
                 engine.setProperty("rate", self.rate)
                 engine.setProperty("volume", self.volume)
-                if self.voice_id:
-                    engine.setProperty("voice", self.voice_id)
+                chosen_voice = self.voice_id or self._pick_calm_male_voice(engine)
+                if chosen_voice:
+                    engine.setProperty("voice", chosen_voice)
 
-                words = max(1, len(text.split()))
-                est_duration = max(0.8, words * (60.0 / self.rate))
+                spoken_text = normalize_text_for_speech_fr(text)
                 stop_amp = threading.Event()
 
                 def _emit_speaking_envelope():
                     t0 = time.time()
                     while not stop_amp.is_set():
                         elapsed = time.time() - t0
-                        amp = 0.35 + 0.55 * abs(np.sin(elapsed * 12.0) * np.cos(elapsed * 5.3))
+                        amp = 0.22 + 0.32 * (0.5 + 0.5 * np.sin(elapsed * 4.2))
                         if self.on_amplitude:
                             self.on_amplitude(float(amp), "speaking")
-                        time.sleep(0.05)
+                        time.sleep(0.06)
 
                 amp_thread = threading.Thread(target=_emit_speaking_envelope, daemon=True)
                 amp_thread.start()
-                engine.say(text)
+                engine.say(spoken_text)
                 engine.runAndWait()
                 stop_amp.set()
                 amp_thread.join(timeout=0.3)
