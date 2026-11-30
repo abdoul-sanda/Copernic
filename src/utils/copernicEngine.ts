@@ -2,6 +2,26 @@ export type OrbState = 'idle' | 'listening' | 'thinking' | 'speaking' | 'call';
 export type OrbPaletteMode = 'spectral' | 'monochrome';
 export type ProviderId = 'google' | 'openai' | 'anthropic' | 'openrouter' | 'opencode';
 
+export interface CopernicPreferences {
+  userTitle: string;
+  language: 'fr-FR' | 'en-US' | 'es-ES' | 'de-DE';
+  wakeGreeting: string;
+  voiceName: string;
+  voiceRate: number;
+  voicePitch: number;
+  wakeWordEnabled: boolean;
+}
+
+export const DEFAULT_PREFERENCES: CopernicPreferences = {
+  userTitle: 'Patron',
+  language: 'fr-FR',
+  wakeGreeting: 'Welcome Sir',
+  voiceName: '',
+  voiceRate: 1.05,
+  voicePitch: 1.0,
+  wakeWordEnabled: false,
+};
+
 export interface CopernicAgent {
   id: string;
   filename: string;
@@ -14,6 +34,48 @@ export interface CopernicAgent {
   priority: number;
   system_prompt: string;
   raw?: string;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'sse' | 'http';
+  endpoint: string;
+  enabled: boolean;
+  status?: 'connected' | 'idle' | 'error';
+}
+
+export interface CopernicPlugin {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  enabled: boolean;
+}
+
+export interface CopernicSkill {
+  id: string;
+  name: string;
+  description: string;
+  trigger: string;
+  instructions: string;
+  enabled: boolean;
+}
+
+export interface ExternalServiceConfig {
+  id: string;
+  name: string;
+  endpoint: string;
+  tokenConfigured: boolean;
+  enabled: boolean;
+}
+
+export interface ImportedMemoryProfile {
+  id: string;
+  sourceName: string;
+  importedAt: string;
+  messageCount: number;
+  summary: string;
 }
 
 export interface ProviderConfig {
@@ -31,7 +93,7 @@ export const MULTI_API_PROVIDERS: Record<ProviderId, ProviderConfig> = {
     label: 'Google Gemini',
     envKey: 'GEMINI_API_KEY',
     baseUrl: 'https://generativelanguage.googleapis.com',
-    models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+    models: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
   },
   openai: {
     id: 'openai',
@@ -55,7 +117,6 @@ export const MULTI_API_PROVIDERS: Record<ProviderId, ProviderConfig> = {
     models: [
       'anthropic/claude-3.7-sonnet',
       'openai/gpt-4o',
-      'google/gemini-2.5-pro',
       'deepseek/deepseek-r1',
     ],
   },
@@ -69,6 +130,100 @@ export const MULTI_API_PROVIDERS: Record<ProviderId, ProviderConfig> = {
   },
 };
 
+export function extractMemorySummary(sourceName: string, rawContent: string): ImportedMemoryProfile {
+  let textToAnalyze = rawContent;
+  let messageCount = 0;
+
+  if (sourceName.toLowerCase().endsWith('.json')) {
+    try {
+      const parsed = JSON.parse(rawContent) as unknown;
+      const messages: string[] = [];
+      const collect = (node: unknown) => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+          node.forEach(collect);
+          return;
+        }
+        const obj = node as Record<string, unknown>;
+        if (typeof obj.content === 'string') {
+          messages.push(obj.content);
+        } else if (Array.isArray(obj.parts)) {
+          obj.parts.forEach((p) => {
+            if (typeof p === 'string') messages.push(p);
+          });
+        } else if (typeof obj.text === 'string') {
+          messages.push(obj.text);
+        }
+        Object.values(obj).forEach((val) => {
+          if (val && typeof val === 'object') collect(val);
+        });
+      };
+      collect(parsed);
+      messageCount = messages.length;
+      textToAnalyze = messages.slice(0, 40).join('\n');
+    } catch {
+      messageCount = 1;
+    }
+  } else {
+    const lines = rawContent.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    messageCount = lines.length;
+    textToAnalyze = lines.slice(0, 50).join('\n');
+  }
+
+  const compact = textToAnalyze.replace(/\s+/g, ' ').trim();
+  const summary =
+    compact.length > 600
+      ? `${compact.slice(0, 597)}...`
+      : compact || `Historique importé depuis ${sourceName}`;
+
+  return {
+    id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    sourceName,
+    importedAt: new Date().toISOString(),
+    messageCount: Math.max(1, messageCount),
+    summary,
+  };
+}
+
+export function buildPersonalizedSystemPrompt(
+  basePrompt: string,
+  prefs?: Partial<CopernicPreferences>,
+  memories: ImportedMemoryProfile[] = [],
+  skills: CopernicSkill[] = [],
+  mcps: McpServerConfig[] = [],
+): string {
+  const title = (prefs?.userTitle || 'Patron').trim();
+  const langMap: Record<string, string> = {
+    'fr-FR': 'français',
+    'en-US': 'anglais',
+    'es-ES': 'espagnol',
+    'de-DE': 'allemand',
+  };
+  const langLabel = langMap[prefs?.language || 'fr-FR'] || 'français';
+
+  let out = `${basePrompt}\n\nConsignes utilisateur : Adresse-toi à l'utilisateur en l'appelant "${title}". Réponds toujours en ${langLabel}, de façon claire et naturelle pour la synthèse vocale.`;
+
+  if (memories.length > 0) {
+    const memText = memories
+      .slice(0, 5)
+      .map((m) => `- [${m.sourceName}] ${m.summary}`)
+      .join('\n');
+    out += `\n\nMémoire personnelle issue des discussions précédentes de ${title} :\n${memText}`;
+  }
+
+  const activeSkills = skills.filter((s) => s.enabled);
+  if (activeSkills.length > 0) {
+    out += `\n\nSkills actifs :\n${activeSkills.map((s) => `- ${s.name}: ${s.instructions}`).join('\n')}`;
+  }
+
+  const activeMcps = mcps.filter((m) => m.enabled);
+  if (activeMcps.length > 0) {
+    out += `\n\nServeurs MCP connectés : ${activeMcps.map((m) => `${m.name} (${m.transport})`).join(', ')}.`;
+  }
+
+  return out;
+}
+
 export function parseAgentFile(filename: string, rawContent: string): CopernicAgent {
   const stem = filename.replace(/\.(md|json)$/i, '');
   if (filename.toLowerCase().endsWith('.json')) {
@@ -79,7 +234,7 @@ export function parseAgentFile(filename: string, rawContent: string): CopernicAg
       format: 'json',
       name: parsed.name || stem,
       description: parsed.description || '',
-      model: parsed.model || 'gemini-2.5-flash',
+      model: parsed.model || 'gemini-4-hydrogen',
       provider: (parsed.provider as ProviderId) || 'google',
       tools: Array.isArray(parsed.tools) ? parsed.tools : [],
       priority: Number(parsed.priority ?? 50),
@@ -96,7 +251,7 @@ export function parseAgentFile(filename: string, rawContent: string): CopernicAg
       format: 'md',
       name: stem,
       description: 'Agent Markdown personnalisé',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-4-hydrogen',
       provider: 'google',
       tools: [],
       priority: 50,
@@ -151,7 +306,7 @@ export function parseAgentFile(filename: string, rawContent: string): CopernicAg
     format: 'md',
     name: String(meta.name || stem),
     description: String(meta.description || ''),
-    model: String(meta.model || 'gemini-2.5-flash'),
+    model: String(meta.model || 'gemini-4-hydrogen'),
     provider: (String(meta.provider || 'google') as ProviderId) || 'google',
     tools,
     priority: Number(meta.priority ?? 50),

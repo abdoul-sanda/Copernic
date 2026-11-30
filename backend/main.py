@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from agent_manager import AgentManager
 from bluetooth_rfcomm import BluetoothRFCOMMServer
+from extensions_manager import import_memory, load_extensions, load_memories, save_extensions
 from llm_router import MultiLLMRouter
 from os_control import (
     automation_action,
@@ -123,6 +124,16 @@ class WebRTCOffer(BaseModel):
     sdp: str
     type: str
     stream_mode: str = "webcam"
+
+
+class MemoryImportPayload(BaseModel):
+    source_name: str
+    content: str
+
+
+class CallInitiatePayload(BaseModel):
+    transport: str = "wifi"
+    target: str = "android"
 
 
 @app.on_event("startup")
@@ -248,6 +259,51 @@ async def api_import_agent(file: UploadFile = File(...)):
     agent = agents.import_agent(file.filename or "custom.md", content)
     await broadcast_event("agents", list(agents.agents.values()))
     return agent
+
+
+@app.delete("/api/agents/{agent_id}")
+async def api_delete_agent(agent_id: str):
+    if not agents.delete_agent(agent_id):
+        raise HTTPException(status_code=404, detail="Agent introuvable")
+    await broadcast_event("agents", list(agents.agents.values()))
+    return {"ok": True, "agents": list(agents.agents.values())}
+
+
+@app.get("/api/extensions")
+def api_get_extensions():
+    return load_extensions()
+
+
+@app.post("/api/extensions")
+def api_save_extensions(payload: Dict[str, Any]):
+    return save_extensions(payload)
+
+
+@app.get("/api/memory")
+def api_get_memory():
+    return {"memories": load_memories()}
+
+
+@app.post("/api/memory/import")
+def api_import_memory(payload: MemoryImportPayload):
+    return {"memories": import_memory(payload.source_name, payload.content)}
+
+
+@app.post("/api/call/initiate")
+async def api_initiate_call(payload: CallInitiatePayload):
+    orb_state["call_active"] = True
+    orb_state["state"] = "call"
+    event_payload = {
+        "direction": "pc_to_phone",
+        "transport": payload.transport,
+        "target": payload.target,
+    }
+    await broadcast_event("call_ring", event_payload)
+    bt_sent = False
+    if payload.transport == "bluetooth":
+        bt_sent = bt_server.send_event({"type": "call_ring", "payload": event_payload})
+    await broadcast_event("orb", orb_state)
+    return {"ok": True, "transport": payload.transport, "bluetooth_pushed": bt_sent}
 
 
 @app.post("/api/os/shell")

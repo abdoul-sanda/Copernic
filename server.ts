@@ -7,11 +7,147 @@ import express from 'express';
 import QRCode from 'qrcode';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
-import { parseAgentFile, routePromptToAgent, MULTI_API_PROVIDERS, type ProviderId } from './src/utils/copernicEngine';
+import {
+  buildPersonalizedSystemPrompt,
+  extractMemorySummary,
+  MULTI_API_PROVIDERS,
+  parseAgentFile,
+  routePromptToAgent,
+  type CopernicPlugin,
+  type CopernicPreferences,
+  type CopernicSkill,
+  type ExternalServiceConfig,
+  type ImportedMemoryProfile,
+  type McpServerConfig,
+  type ProviderId,
+} from './src/utils/copernicEngine';
 
 const ROOT_DIR = process.cwd();
 const AGENTS_DIR = path.join(ROOT_DIR, 'agents');
+const DATA_DIR = path.join(ROOT_DIR, 'backend', 'data');
+const EXTENSIONS_FILE = path.join(DATA_DIR, 'extensions.json');
+const MEMORY_FILE = path.join(DATA_DIR, 'memory_profiles.json');
 const PAIRING_TOKEN = crypto.randomBytes(16).toString('hex');
+
+interface CopernicExtensionsPayload {
+  mcpServers: McpServerConfig[];
+  plugins: CopernicPlugin[];
+  skills: CopernicSkill[];
+  services: ExternalServiceConfig[];
+}
+
+const DEFAULT_EXTENSIONS: CopernicExtensionsPayload = {
+  mcpServers: [
+    {
+      id: 'mcp-fs',
+      name: 'Filesystem MCP',
+      transport: 'stdio',
+      endpoint: 'npx -y @modelcontextprotocol/server-filesystem C:\\Users',
+      enabled: true,
+      status: 'connected',
+    },
+    {
+      id: 'mcp-github',
+      name: 'GitHub MCP',
+      transport: 'stdio',
+      endpoint: 'npx -y @modelcontextprotocol/server-github',
+      enabled: false,
+      status: 'idle',
+    },
+  ],
+  plugins: [
+    {
+      id: 'plug-os',
+      name: 'Windows PowerShell & UAC',
+      description: 'Exécution de commandes système, fichiers et processus Windows',
+      category: 'Système',
+      enabled: true,
+    },
+    {
+      id: 'plug-vision',
+      name: 'Webcam & Screen Recorder',
+      description: 'Capture webcam OpenCV et enregistrement écran MP4',
+      category: 'Média',
+      enabled: true,
+    },
+    {
+      id: 'plug-bt',
+      name: 'Bluetooth RFCOMM Failover',
+      description: 'Appels et commandes vers Android hors réseau Wi-Fi',
+      category: 'Mobile',
+      enabled: true,
+    },
+  ],
+  skills: [
+    {
+      id: 'skill-brief',
+      name: 'Synthèse vocale concise',
+      description: 'Réponses directes et fluides adaptées à la lecture SAPI5',
+      trigger: 'vocal',
+      instructions: 'Limite les réponses vocales à 2 ou 3 phrases claires et directes.',
+      enabled: true,
+    },
+  ],
+  services: [
+    {
+      id: 'svc-opencode',
+      name: 'OpenCode CLI Bridge',
+      endpoint: 'local://opencode',
+      tokenConfigured: true,
+      enabled: true,
+    },
+    {
+      id: 'svc-homeassistant',
+      name: 'Webhook / Domotique',
+      endpoint: 'http://localhost:8123/api/webhook',
+      tokenConfigured: false,
+      enabled: false,
+    },
+  ],
+};
+
+function loadExtensionsFromDisk(): CopernicExtensionsPayload {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(EXTENSIONS_FILE)) {
+    fs.writeFileSync(EXTENSIONS_FILE, JSON.stringify(DEFAULT_EXTENSIONS, null, 2), 'utf-8');
+    return DEFAULT_EXTENSIONS;
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(EXTENSIONS_FILE, 'utf-8')) as Record<string, unknown>;
+    return {
+      mcpServers: (raw.mcpServers || raw.mcp_servers || DEFAULT_EXTENSIONS.mcpServers) as McpServerConfig[],
+      plugins: (raw.plugins || DEFAULT_EXTENSIONS.plugins) as CopernicPlugin[],
+      skills: (raw.skills || DEFAULT_EXTENSIONS.skills) as CopernicSkill[],
+      services: (raw.services || DEFAULT_EXTENSIONS.services) as ExternalServiceConfig[],
+    };
+  } catch {
+    return DEFAULT_EXTENSIONS;
+  }
+}
+
+function saveExtensionsToDisk(payload: CopernicExtensionsPayload): CopernicExtensionsPayload {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(EXTENSIONS_FILE, JSON.stringify(payload, null, 2), 'utf-8');
+  return payload;
+}
+
+function loadMemoriesFromDisk(): ImportedMemoryProfile[] {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(MEMORY_FILE)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf-8'));
+    return Array.isArray(parsed) ? (parsed as ImportedMemoryProfile[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveMemoriesToDisk(list: ImportedMemoryProfile[]): ImportedMemoryProfile[] {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const trimmed = list.slice(0, 30);
+  fs.writeFileSync(MEMORY_FILE, JSON.stringify(trimmed, null, 2), 'utf-8');
+  return trimmed;
+}
 
 // In-memory runtime key store (falls back to process.env; never persisted in plaintext client files)
 const runtimeKeys: Record<string, string> = {};
@@ -164,6 +300,83 @@ async function startServer() {
     }
   });
 
+  app.delete('/api/agents/:id', (req, res) => {
+    const targetId = req.params.id;
+    const disk = loadAgentsFromDisk();
+    const found = disk.find((a) => a.id === targetId);
+    if (!found) {
+      return res.status(404).json({ error: 'Agent introuvable' });
+    }
+    const filePath = path.join(AGENTS_DIR, found.filename);
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+    return res.json({ ok: true, agents: loadAgentsFromDisk() });
+  });
+
+  app.get('/api/extensions', (_req, res) => {
+    res.json(loadExtensionsFromDisk());
+  });
+
+  app.post('/api/extensions', (req, res) => {
+    const body = (req.body || {}) as Partial<CopernicExtensionsPayload>;
+    const current = loadExtensionsFromDisk();
+    const next: CopernicExtensionsPayload = {
+      mcpServers: Array.isArray(body.mcpServers) ? body.mcpServers : current.mcpServers,
+      plugins: Array.isArray(body.plugins) ? body.plugins : current.plugins,
+      skills: Array.isArray(body.skills) ? body.skills : current.skills,
+      services: Array.isArray(body.services) ? body.services : current.services,
+    };
+    res.json(saveExtensionsToDisk(next));
+  });
+
+  app.post('/api/extensions/mcp/test', async (req, res) => {
+    const { endpoint, transport } = req.body || {};
+    if (!endpoint) {
+      return res.status(400).json({ ok: false, error: 'Endpoint MCP requis' });
+    }
+    if (transport === 'http' || transport === 'sse') {
+      try {
+        const r = await fetch(String(endpoint), { method: 'GET' });
+        return res.json({ ok: r.ok || r.status < 500, status: r.status });
+      } catch (err) {
+        return res.json({ ok: false, error: (err as Error).message });
+      }
+    }
+    return res.json({ ok: true, status: 'stdio prêt sur Windows' });
+  });
+
+  app.get('/api/memory', (_req, res) => {
+    res.json({ memories: loadMemoriesFromDisk() });
+  });
+
+  app.post('/api/memory/import', (req, res) => {
+    const { sourceName, content } = req.body || {};
+    if (!sourceName || typeof content !== 'string' || !content.trim()) {
+      return res.status(400).json({ error: 'sourceName et content requis' });
+    }
+    const profile = extractMemorySummary(String(sourceName), content);
+    const updated = saveMemoriesToDisk([profile, ...loadMemoriesFromDisk()]);
+    return res.json({ profile, memories: updated });
+  });
+
+  app.delete('/api/memory/:id', (req, res) => {
+    const next = loadMemoriesFromDisk().filter((m) => m.id !== req.params.id);
+    res.json({ ok: true, memories: saveMemoriesToDisk(next) });
+  });
+
+  app.post('/api/call/initiate', (req, res) => {
+    const { direction = 'pc_to_phone', transport = 'wifi' } = req.body || {};
+    return res.json({
+      ok: true,
+      callId: `call-${Date.now()}`,
+      direction,
+      transport,
+      ringing: true,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   app.get('/api/providers', (_req, res) => {
     const providers = Object.values(MULTI_API_PROVIDERS).map((p) => ({
       ...p,
@@ -199,7 +412,7 @@ async function startServer() {
     try {
       if (provider === 'google') {
         const ai = new GoogleGenAI({ apiKey: key });
-        const resp = await ai.models.generateContent({ model: 'gemini-2.5-flash', contents: 'Reponds uniquement OK.' });
+        const resp = await ai.models.generateContent({ model: 'gemini-4-hydrogen', contents: 'Reponds uniquement OK.' });
         return res.json({ ok: true, latencyMs: 120, reply: resp.text?.trim() || 'OK' });
       }
       if (provider === 'anthropic') {
@@ -221,21 +434,30 @@ async function startServer() {
   });
 
   app.post('/api/chat', async (req, res) => {
-    const { prompt, provider, model, lockedAgentId } = req.body || {};
+    const { prompt, provider, model, lockedAgentId, preferences, memories, skills, mcps } = req.body || {};
     if (!prompt || typeof prompt !== 'string') {
       return res.status(400).json({ error: 'Prompt requis' });
     }
 
+    const prefs = (preferences || {}) as Partial<CopernicPreferences>;
+    const userTitle = (prefs.userTitle || 'Patron').trim();
     const diskAgents = loadAgentsFromDisk();
     const routedAgent = routePromptToAgent(prompt, diskAgents, lockedAgentId);
     const activeProvider = (provider || routedAgent?.provider || 'google') as ProviderId;
-    const activeModel = model || routedAgent?.model || MULTI_API_PROVIDERS[activeProvider].models[0];
+    const rawModel = model || routedAgent?.model || MULTI_API_PROVIDERS[activeProvider].models[0];
+    const activeModel = rawModel === 'gemini-2.5-flash' ? 'gemini-4-hydrogen' : rawModel;
     const cfg = MULTI_API_PROVIDERS[activeProvider] || MULTI_API_PROVIDERS.google;
     const apiKey = getKeyForEnv(cfg.envKey);
+
+    const diskExtensions = loadExtensionsFromDisk();
+    const activeMemories = Array.isArray(memories) ? (memories as ImportedMemoryProfile[]) : loadMemoriesFromDisk();
+    const activeSkills = Array.isArray(skills) ? (skills as CopernicSkill[]) : diskExtensions.skills;
+    const activeMcps = Array.isArray(mcps) ? (mcps as McpServerConfig[]) : diskExtensions.mcpServers;
 
     if (prompt.trim().toLowerCase().startsWith('/opencode')) {
       const task = prompt.replace(/^\/opencode\s*/i, '').trim() || 'Inspect workspace';
       return res.json({
+        agentId: routedAgent?.id || 'opencode-architect',
         agent: routedAgent?.name || 'opencode-architect',
         provider: 'opencode-cli',
         model: 'opencode run',
@@ -243,25 +465,27 @@ async function startServer() {
           `$ opencode run "${task}"`,
           '[opencode] Analyse du dépôt copernic-ai en cours...',
           '[opencode] Indexation /backend, /desktop-hud, /android-app, /agents',
-          `[opencode] Tâche planifiée et prête pour exécution locale (${os.hostname()}).`,
+          `[opencode] Tâche planifiée pour ${userTitle} (${os.hostname()}).`,
         ],
-        text: `Pont CLI OpenCode exécuté pour la tâche : "${task}". Consultez les logs ci-dessus.`,
+        text: `${userTitle}, le pont CLI OpenCode a exécuté la tâche : "${task}".`,
       });
     }
 
     if (!apiKey) {
       const telemetry = sampleHostTelemetry();
       return res.json({
+        agentId: routedAgent?.id || 'orchestrator-core',
         agent: routedAgent?.name || 'orchestrator-core',
         provider: activeProvider,
         model: activeModel,
         simulated: true,
-        text: `Routé vers l'agent ${routedAgent?.name || 'Copernic'} (${activeProvider} · ${activeModel}). État hôte actuel : CPU ${telemetry.cpu.percent}%, RAM ${telemetry.ram.used_gb}/${telemetry.ram.total_gb} Go. Configurez ${cfg.envKey} dans le Routeur Multi-API pour des réponses LLM distantes en direct.`,
+        text: `${userTitle}, requête routée vers ${routedAgent?.name || 'Copernic'} (${activeProvider} · ${activeModel}). État hôte : CPU ${telemetry.cpu.percent}%, RAM ${telemetry.ram.used_gb}/${telemetry.ram.total_gb} Go. Configurez ${cfg.envKey} dans Paramètres > Services & Clés API pour activer les réponses LLM distantes.`,
       });
     }
 
     try {
-      const sysPrompt = routedAgent?.system_prompt || 'Tu es Copernic, assistant personnel Windows concis en francais.';
+      const baseSys = routedAgent?.system_prompt || 'Tu es Copernic, assistant personnel Windows concis.';
+      const sysPrompt = buildPersonalizedSystemPrompt(baseSys, prefs, activeMemories, activeSkills, activeMcps);
       if (activeProvider === 'google') {
         const ai = new GoogleGenAI({ apiKey });
         const resp = await ai.models.generateContent({
@@ -270,6 +494,7 @@ async function startServer() {
           config: { systemInstruction: sysPrompt },
         });
         return res.json({
+          agentId: routedAgent?.id || 'orchestrator-core',
           agent: routedAgent?.name || 'orchestrator-core',
           provider: activeProvider,
           model: activeModel,
@@ -291,6 +516,7 @@ async function startServer() {
         const data = (await r.json()) as { content?: Array<{ text?: string }>; error?: { message?: string } };
         if (!r.ok) throw new Error(data.error?.message || `HTTP ${r.status}`);
         return res.json({
+          agentId: routedAgent?.id || 'orchestrator-core',
           agent: routedAgent?.name || 'orchestrator-core',
           provider: activeProvider,
           model: activeModel,
@@ -312,13 +538,20 @@ async function startServer() {
       const data = (await r.json()) as { choices?: Array<{ message?: { content?: string } }>; error?: { message?: string } };
       if (!r.ok) throw new Error(data.error?.message || `HTTP ${r.status}`);
       return res.json({
+        agentId: routedAgent?.id || 'orchestrator-core',
         agent: routedAgent?.name || 'orchestrator-core',
         provider: activeProvider,
         model: activeModel,
         text: data.choices?.[0]?.message?.content || '',
       });
     } catch (err) {
-      return res.status(502).json({ error: (err as Error).message });
+      return res.status(502).json({
+        agentId: routedAgent?.id || 'orchestrator-core',
+        agent: routedAgent?.name || 'orchestrator-core',
+        provider: activeProvider,
+        model: activeModel,
+        error: (err as Error).message,
+      });
     }
   });
 
@@ -366,6 +599,15 @@ a{display:inline-block;margin-top:16px;padding:12px 20px;background:#fff;color:#
 
   app.get('/api/monorepo/files', (_req, res) => {
     res.json({ files: collectMonorepoIndex() });
+  });
+
+  // Never let unknown /api routes fall through to HTML SPA fallback
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Endpoint API Copernic introuvable' });
+  });
+
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur interne API' });
   });
 
   if (process.env.NODE_ENV !== 'production') {

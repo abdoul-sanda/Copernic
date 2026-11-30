@@ -1,17 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import {
   Bell,
+  Bot,
   Cpu,
+  Lock,
   Mic,
   MicOff,
-  QrCode,
+  Phone,
+  PhoneOff,
   Settings,
-  ShieldCheck,
   Smartphone,
   Sparkles,
   Wifi,
 } from 'lucide-react';
-import { MULTI_API_PROVIDERS, OrbPaletteMode, OrbState, ProviderId } from '../utils/copernicEngine';
+import { MULTI_API_PROVIDERS, OrbState, ProviderId } from '../utils/copernicEngine';
+import { TranscriptDrawer, TranscriptEntry } from './TranscriptDrawer';
 
 export interface TelemetryData {
   hostname?: string;
@@ -30,52 +33,64 @@ export interface HudNotification {
   detail: string;
 }
 
+export type CallSessionState = 'idle' | 'ringing_outgoing' | 'ringing_incoming' | 'active';
+
 interface HudWidgetsProps {
   telemetry: TelemetryData | null;
   orbState: OrbState;
-  paletteMode: OrbPaletteMode;
-  onTogglePalette: () => void;
+  userTitle: string;
+  language: string;
   activeProvider: ProviderId;
   activeModel: string;
+  activeAgentName: string;
+  isAgentLocked: boolean;
   onChangeModel: (provider: ProviderId, model: string) => void;
   micActive: boolean;
-  continuousListening: boolean;
   onToggleMic: () => void;
-  onToggleContinuous: () => void;
   mobileTransport: 'wifi' | 'bluetooth' | 'disconnected';
+  callState: CallSessionState;
+  onAnswerCall: () => void;
+  onEndCall: () => void;
   notifications: HudNotification[];
-  onOpenQrModal: () => void;
-  onOpenControlCenter: (tab?: 'providers' | 'agents' | 'android' | 'design' | 'repo') => void;
-  onOpenOnboarding: () => void;
-  onboardingCompleted: boolean;
+  onOpenSettings: () => void;
+  transcript: TranscriptEntry[];
+  drawerOpen: boolean;
+  onToggleDrawer: () => void;
+  onSendPrompt: (prompt: string) => void;
+  isBusy: boolean;
 }
 
 const STATE_LABELS: Record<OrbState, string> = {
   idle: 'En veille',
   listening: 'Écoute vocale',
   thinking: 'Traitement',
-  speaking: 'Synthèse SAPI5',
+  speaking: 'Synthèse vocale',
   call: 'Appel Android actif',
 };
 
 export const HudWidgets: React.FC<HudWidgetsProps> = ({
   telemetry,
   orbState,
-  paletteMode,
-  onTogglePalette,
+  userTitle,
+  language,
   activeProvider,
   activeModel,
+  activeAgentName,
+  isAgentLocked,
   onChangeModel,
   micActive,
-  continuousListening,
   onToggleMic,
-  onToggleContinuous,
   mobileTransport,
+  callState,
+  onAnswerCall,
+  onEndCall,
   notifications,
-  onOpenQrModal,
-  onOpenControlCenter,
-  onOpenOnboarding,
-  onboardingCompleted,
+  onOpenSettings,
+  transcript,
+  drawerOpen,
+  onToggleDrawer,
+  onSendPrompt,
+  isBusy,
 }) => {
   const [now, setNow] = useState(() => new Date());
   const [notifExpanded, setNotifExpanded] = useState(false);
@@ -85,13 +100,14 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
     return () => window.clearInterval(id);
   }, []);
 
-  const formattedDate = now.toLocaleDateString('fr-FR', {
+  const locale = language || 'fr-FR';
+  const formattedDate = now.toLocaleDateString(locale, {
     weekday: 'long',
     day: 'numeric',
     month: 'long',
     year: 'numeric',
   });
-  const formattedTime = now.toLocaleTimeString('fr-FR', {
+  const formattedTime = now.toLocaleTimeString(locale, {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
@@ -101,35 +117,46 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-5 sm:p-7">
-      {/* TOP BAR: TOP-LEFT (DATE, CLOCK, API, MOBILE) & TOP-RIGHT (HARDWARE TELEMETRY) */}
+      {/* TOP ROW */}
       <div className="flex items-start justify-between gap-6">
-        {/* Top Left */}
+        {/* Top Left: Identity, Clock, Active Agent, Connections */}
         <section
           aria-label="Horloge et état système"
-          className="pointer-events-auto max-w-sm space-y-2 text-left"
+          className="pointer-events-auto max-w-md space-y-1.5 text-left"
         >
-          <div className="flex items-baseline gap-3">
+          <div className="flex items-baseline gap-2.5">
             <h1 className="font-display text-lg font-semibold tracking-wider text-white uppercase">
               Copernic
             </h1>
-            <span className="text-xs text-slate-400">·</span>
-            <span className="text-xs font-medium text-sky-300">{STATE_LABELS[orbState]}</span>
+            <span className="text-xs text-slate-500">·</span>
+            <span className="text-xs font-medium text-cyan-300">{STATE_LABELS[orbState]}</span>
+            <span className="text-xs text-slate-600">·</span>
+            <span className="text-xs text-slate-400">{userTitle}</span>
           </div>
 
-          <div className="space-y-0.5">
+          <div>
             <div className="font-mono text-2xl sm:text-3xl font-medium tracking-tight text-white tabular-nums">
               {formattedTime}
             </div>
             <div className="text-xs capitalize text-slate-400">{formattedDate}</div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-xs text-slate-300">
-            <span className="inline-flex items-center gap-1.5">
-              <Sparkles className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 text-xs text-slate-300">
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <Sparkles className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
               <span>{providerLabel}</span>
             </span>
             <span className="text-slate-600" aria-hidden="true">/</span>
-            <span className="inline-flex items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-cyan-200">
+              {isAgentLocked ? (
+                <Lock className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+              ) : (
+                <Bot className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+              )}
+              <span>Agent : {activeAgentName}</span>
+            </span>
+            <span className="text-slate-600" aria-hidden="true">/</span>
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
               {mobileTransport === 'bluetooth' ? (
                 <Smartphone className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
               ) : (
@@ -137,36 +164,23 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
               )}
               <span>
                 {mobileTransport === 'wifi'
-                  ? 'Android Wi-Fi WebRTC'
+                  ? 'Wi-Fi WebRTC'
                   : mobileTransport === 'bluetooth'
-                    ? 'Android Bluetooth RFCOMM'
+                    ? 'Bluetooth RFCOMM'
                     : 'Mobile en attente'}
               </span>
             </span>
-          </div>
-
-          <div className="pt-1">
-            <button
-              type="button"
-              onClick={onOpenOnboarding}
-              className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white transition-colors"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 text-slate-300" aria-hidden="true" />
-              <span>
-                {onboardingCompleted ? 'Permissions Windows vérifiées' : 'Initialiser permissions Windows (5 étapes)'}
-              </span>
-            </button>
           </div>
         </section>
 
         {/* Top Right: Live Hardware Telemetry */}
         <aside
           aria-label="Télémétrie matérielle en direct"
-          className="pointer-events-auto hidden sm:block w-80 rounded-xl border border-white/10 bg-[#07090d]/90 px-4 py-3 text-right"
+          className="pointer-events-auto hidden md:block w-[360px] rounded-xl border border-white/10 bg-[#07090e]/90 px-4 py-3"
         >
           <div className="mb-2 flex items-center justify-between text-xs text-slate-400">
-            <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
-              <Cpu className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+            <span className="inline-flex items-center gap-1.5 font-medium text-slate-200 whitespace-nowrap">
+              <Cpu className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
               Télémétrie Matérielle
             </span>
             <span className="font-mono text-[11px] text-slate-400 tabular-nums">
@@ -174,47 +188,37 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
             </span>
           </div>
 
-          <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-left font-mono text-xs tabular-nums">
-            <div className="flex justify-between text-slate-300">
+          <div className="grid grid-cols-2 gap-x-5 gap-y-1.5 font-mono text-xs tabular-nums">
+            <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
               <span className="text-slate-500">CPU</span>
-              <span>
-                {telemetry ? `${telemetry.cpu.percent}% · ${telemetry.cpu.temp_c ?? 48}°C` : '--'}
-              </span>
+              <span>{telemetry ? `${telemetry.cpu.percent}% · ${telemetry.cpu.temp_c ?? 48}°C` : '--'}</span>
             </div>
-            <div className="flex justify-between text-slate-300">
+            <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
               <span className="text-slate-500">RAM</span>
-              <span>
-                {telemetry ? `${telemetry.ram.used_gb}/${telemetry.ram.total_gb}G` : '--'}
-              </span>
+              <span>{telemetry ? `${telemetry.ram.used_gb}/${telemetry.ram.total_gb}G` : '--'}</span>
             </div>
-            <div className="flex justify-between text-slate-300">
+            <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
               <span className="text-slate-500">GPU</span>
-              <span>
-                {telemetry ? `${telemetry.gpu.load_percent}% · ${telemetry.gpu.temp_c ?? 45}°C` : '--'}
-              </span>
+              <span>{telemetry ? `${telemetry.gpu.load_percent}% · ${telemetry.gpu.temp_c ?? 45}°C` : '--'}</span>
             </div>
-            <div className="flex justify-between text-slate-300">
+            <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
               <span className="text-slate-500">VRAM</span>
-              <span>
-                {telemetry ? `${Math.round(telemetry.gpu.vram_used_mb / 100) / 10}G` : '--'}
-              </span>
+              <span>{telemetry ? `${Math.round(telemetry.gpu.vram_used_mb / 100) / 10}G` : '--'}</span>
             </div>
-            <div className="flex justify-between text-slate-300">
+            <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
               <span className="text-slate-500">BAT</span>
               <span>
                 {telemetry?.battery ? `${telemetry.battery.percent}%${telemetry.battery.plugged ? '+' : ''}` : 'AC'}
               </span>
             </div>
-            <div className="flex justify-between text-slate-300">
+            <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
               <span className="text-slate-500">NET</span>
-              <span>
-                {telemetry ? `${telemetry.network.rx_kbps}/${telemetry.network.tx_kbps}k` : '--'}
-              </span>
+              <span>{telemetry ? `${telemetry.network.rx_kbps}/${telemetry.network.tx_kbps}k` : '--'}</span>
             </div>
           </div>
 
           {telemetry?.disks?.[0] && (
-            <div className="mt-2 flex items-center justify-between border-t border-white/10 pt-1.5 font-mono text-[11px] text-slate-400 tabular-nums">
+            <div className="mt-2 flex items-center justify-between border-t border-white/10 pt-1.5 font-mono text-[11px] text-slate-400 tabular-nums whitespace-nowrap">
               <span>Disque {telemetry.disks[0].mount}</span>
               <span>
                 {telemetry.disks[0].used_gb} / {telemetry.disks[0].total_gb} Go ({telemetry.disks[0].percent}%)
@@ -224,10 +228,10 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
         </aside>
       </div>
 
-      {/* BOTTOM BAR: BOTTOM-LEFT (MODEL, MIC, SETTINGS) & BOTTOM-RIGHT (NOTIFICATIONS & QR CODE) */}
-      <div className="flex flex-col-reverse gap-4 sm:flex-row sm:items-end sm:justify-between">
-        {/* Bottom Left */}
-        <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+      {/* UNIFIED BOTTOM DOCK (Uncluttered: Phone QR & Extensions live inside Paramètres) */}
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+        {/* Bottom Left: Model Selector, Mic, Unified Settings */}
+        <div className="pointer-events-auto flex items-center gap-2 shrink-0">
           <label htmlFor="hud-model-select" className="sr-only">
             Sélecteur rapide du modèle actif
           </label>
@@ -238,7 +242,7 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
               const [prov, mdl] = e.target.value.split('::');
               onChangeModel(prov as ProviderId, mdl);
             }}
-            className="h-10 rounded-lg border border-white/15 bg-[#090c12] px-3 text-xs font-medium text-white focus:border-sky-400 focus:outline-none"
+            className="h-10 max-w-[205px] truncate rounded-lg border border-white/15 bg-[#090c12] px-3 text-xs font-medium text-white focus:border-cyan-400 focus:outline-none"
           >
             {Object.values(MULTI_API_PROVIDERS).map((prov) => (
               <optgroup key={prov.id} label={prov.label}>
@@ -255,53 +259,74 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
             type="button"
             onClick={onToggleMic}
             aria-label={micActive ? 'Couper le microphone' : 'Activer le microphone'}
-            className={`inline-flex h-10 items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`inline-flex h-10 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               micActive
-                ? 'border-sky-400 bg-sky-400/15 text-sky-200'
+                ? 'border-cyan-400 bg-cyan-400/15 text-cyan-200'
                 : 'border-white/15 bg-[#090c12] text-slate-200 hover:border-white/30'
             }`}
           >
             {micActive ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
-            <span>{micActive ? 'Écoute active' : 'Micro'}</span>
+            <span>{micActive ? 'Écoute' : 'Micro'}</span>
           </button>
 
           <button
             type="button"
-            onClick={onToggleContinuous}
-            aria-pressed={continuousListening}
-            className={`h-10 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap ${
-              continuousListening
-                ? 'border-violet-400/70 bg-violet-500/15 text-violet-200'
-                : 'border-white/15 bg-[#090c12] text-slate-400 hover:text-white'
-            }`}
-          >
-            Mot-clé « Copernic »
-          </button>
-
-          <button
-            type="button"
-            onClick={onTogglePalette}
-            className="h-10 rounded-lg border border-white/15 bg-[#090c12] px-3 text-xs font-medium text-slate-300 hover:border-white/30 hover:text-white transition-colors whitespace-nowrap"
-          >
-            Orbe: {paletteMode === 'spectral' ? 'Spectral' : 'Blanc Pur'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onOpenControlCenter('providers')}
-            aria-label="Ouvrir Paramètres et Agents"
-            className="inline-flex h-10 items-center gap-2 rounded-lg border border-white/15 bg-[#090c12] px-3.5 text-xs font-medium text-slate-200 hover:border-white/30 hover:text-white transition-colors whitespace-nowrap"
+            onClick={onOpenSettings}
+            aria-label="Ouvrir les paramètres Copernic"
+            className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-[#090c12] px-3.5 text-xs font-medium text-slate-200 hover:border-white/30 hover:text-white transition-colors whitespace-nowrap shrink-0"
           >
             <Settings className="h-4 w-4" aria-hidden="true" />
-            <span>Paramètres & Agents</span>
+            <span>Paramètres</span>
           </button>
         </div>
 
-        {/* Bottom Right */}
-        <div className="pointer-events-auto flex flex-col items-end gap-2">
+        {/* Bottom Center: Integrated Command Bar + Upward Log Drawer */}
+        <TranscriptDrawer
+          entries={transcript}
+          isOpen={drawerOpen}
+          onToggleOpen={onToggleDrawer}
+          onSendPrompt={onSendPrompt}
+          isBusy={isBusy}
+          activeAgentName={activeAgentName}
+          isAgentLocked={isAgentLocked}
+        />
+
+        {/* Bottom Right: Compact Active Call Banner (only when ringing/active) & Notifications */}
+        <div className="pointer-events-auto relative flex items-center justify-end gap-2 shrink-0">
+          {callState !== 'idle' && (
+            <div className="flex h-10 items-center gap-2 rounded-lg border border-cyan-400/50 bg-[#09121a] px-3 text-xs text-white">
+              <Phone className="h-3.5 w-3.5 text-cyan-300" aria-hidden="true" />
+              <span className="whitespace-nowrap">
+                {callState === 'ringing_outgoing'
+                  ? `Appel Mobile (${mobileTransport === 'bluetooth' ? 'BT' : 'Wi-Fi'})...`
+                  : callState === 'ringing_incoming'
+                    ? `Appel entrant (${mobileTransport === 'bluetooth' ? 'BT' : 'Wi-Fi'})`
+                    : `Appel actif (${mobileTransport === 'bluetooth' ? 'BT' : 'Wi-Fi'})`}
+              </span>
+              {callState === 'ringing_incoming' && (
+                <button
+                  type="button"
+                  onClick={onAnswerCall}
+                  className="rounded bg-white px-2 py-1 text-[11px] font-semibold text-black hover:bg-slate-200"
+                >
+                  Répondre
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onEndCall}
+                aria-label="Raccrocher"
+                className="inline-flex items-center gap-1 rounded bg-red-500 px-2 py-1 text-[11px] font-semibold text-white hover:bg-red-400"
+              >
+                <PhoneOff className="h-3 w-3" />
+                <span>Raccrocher</span>
+              </button>
+            </div>
+          )}
+
           {notifExpanded && (
-            <div className="w-80 rounded-xl border border-white/15 bg-[#090c12] p-3 text-xs">
-              <div className="mb-2 flex items-center justify-between text-slate-300 font-medium">
+            <div className="absolute bottom-full right-0 mb-3 w-80 rounded-xl border border-white/15 bg-[#090c12] p-3 text-xs shadow-2xl">
+              <div className="mb-2 flex items-center justify-between font-medium text-slate-300">
                 <span>Centre de notifications</span>
                 <button
                   type="button"
@@ -311,40 +336,29 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
                   Fermer
                 </button>
               </div>
-              <ul className="space-y-2 max-h-44 overflow-y-auto">
+              <ul className="max-h-44 space-y-2 overflow-y-auto">
                 {notifications.map((n) => (
                   <li key={n.id} className="border-t border-white/10 pt-1.5">
                     <div className="flex justify-between text-slate-200">
                       <span className="font-medium">{n.title}</span>
                       <span className="font-mono text-[10px] text-slate-500">{n.time}</span>
                     </div>
-                    <p className="text-slate-400 mt-0.5">{n.detail}</p>
+                    <p className="mt-0.5 text-slate-400">{n.detail}</p>
                   </li>
                 ))}
               </ul>
             </div>
           )}
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setNotifExpanded((v) => !v)}
-              aria-label="Notifications système"
-              className="inline-flex h-10 items-center gap-2 rounded-lg border border-white/15 bg-[#090c12] px-3 text-xs font-medium text-slate-300 hover:border-white/30 hover:text-white transition-colors whitespace-nowrap"
-            >
-              <Bell className="h-4 w-4" aria-hidden="true" />
-              <span className="tabular-nums">{notifications.length}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenQrModal}
-              className="inline-flex h-10 items-center gap-2 rounded-lg bg-white px-4 text-xs font-semibold text-black hover:bg-slate-200 transition-colors whitespace-nowrap"
-            >
-              <QrCode className="h-4 w-4" aria-hidden="true" />
-              <span>Connecter mon téléphone (QR Code)</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setNotifExpanded((v) => !v)}
+            aria-label="Notifications système"
+            className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-[#090c12] px-3 text-xs font-medium text-slate-300 hover:border-white/30 hover:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <Bell className="h-4 w-4" aria-hidden="true" />
+            <span className="tabular-nums">{notifications.length}</span>
+          </button>
         </div>
       </div>
     </div>

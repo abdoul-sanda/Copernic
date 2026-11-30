@@ -23,7 +23,7 @@ def parse_markdown_agent(path: Path) -> Optional[Dict[str, Any]]:
         "format": "md",
         "name": meta.get("name", path.stem),
         "description": meta.get("description", ""),
-        "model": meta.get("model", "gemini-2.5-flash"),
+        "model": meta.get("model", "gemini-4-hydrogen"),
         "provider": meta.get("provider", "google"),
         "tools": meta.get("tools", []),
         "priority": int(meta.get("priority", 50)),
@@ -41,7 +41,7 @@ def parse_json_agent(path: Path) -> Optional[Dict[str, Any]]:
         "format": "json",
         "name": data.get("name", path.stem),
         "description": data.get("description", ""),
-        "model": data.get("model", "gemini-2.5-flash"),
+        "model": data.get("model", "gemini-4-hydrogen"),
         "provider": data.get("provider", "google"),
         "tools": data.get("tools", []),
         "priority": int(data.get("priority", 50)),
@@ -107,6 +107,16 @@ class AgentManager:
         self.reload()
         return self.agents[dest.stem]
 
+    def delete_agent(self, agent_id: str) -> bool:
+        agent = self.agents.get(agent_id)
+        if not agent:
+            return False
+        target = self.agents_dir / agent["filename"]
+        if target.exists():
+            target.unlink()
+        self.reload()
+        return True
+
     def route_prompt(self, prompt: str, locked_agent_id: Optional[str] = None) -> Dict[str, Any]:
         if locked_agent_id and locked_agent_id in self.agents:
             return self.agents[locked_agent_id]
@@ -129,4 +139,4 @@ class AgentManager:
                     score += 35
             scores.append((score, agent))
         scores.sort(key=lambda item: item[0], reverse=True)
-        return scores[0][1] if scores else {"id": "default", "name": "Copernic Core", "provider": "google", "model": "gemini-2.5-flash", "system_prompt": ""}
+        return scores[0][1] if scores else {"id": "default", "name": "Copernic Core", "provider": "google", "model": "gemini-4-hydrogen", "system_prompt": ""}

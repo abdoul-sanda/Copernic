@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Bluetooth,
   Bot,
+  BrainCircuit,
   Camera,
   Check,
   Code2,
@@ -11,24 +12,50 @@ import {
   Lock,
   Monitor,
   Phone,
+  PhoneCall,
+  PhoneIncoming,
   PhoneOff,
+  Plug,
+  Plus,
+  QrCode,
   Radio,
+  ShieldCheck,
+  Sliders,
   Smartphone,
+  Sparkles,
+  Trash2,
   Upload,
   Video,
+  Volume2,
   Wifi,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
   CopernicAgent,
+  CopernicPlugin,
+  CopernicPreferences,
+  CopernicSkill,
+  ExternalServiceConfig,
+  ImportedMemoryProfile,
+  McpServerConfig,
   MULTI_API_PROVIDERS,
+  OrbPaletteMode,
   OrbState,
   ProviderId,
 } from '../utils/copernicEngine';
-import { TelemetryData } from './HudWidgets';
+import { CallSessionState, TelemetryData } from './HudWidgets';
 import { DesignSystemAndUml } from './DesignSystemAndUml';
 
-export type ControlCenterTab = 'providers' | 'agents' | 'android' | 'design' | 'repo';
+export type ControlCenterTab =
+  | 'general'
+  | 'providers'
+  | 'extensions'
+  | 'memory'
+  | 'agents'
+  | 'android'
+  | 'design'
+  | 'repo';
 
 interface MonorepoFile {
   path: string;
@@ -37,24 +64,55 @@ interface MonorepoFile {
   content: string;
 }
 
+export interface CopernicExtensionsState {
+  mcpServers: McpServerConfig[];
+  plugins: CopernicPlugin[];
+  skills: CopernicSkill[];
+  services: ExternalServiceConfig[];
+}
+
 interface ControlCenterModalProps {
   isOpen: boolean;
   activeTab: ControlCenterTab;
   onChangeTab: (tab: ControlCenterTab) => void;
   onClose: () => void;
+  preferences: CopernicPreferences;
+  onUpdatePreferences: (patch: Partial<CopernicPreferences>) => void;
+  onTestVoice: () => void;
+  paletteMode: OrbPaletteMode;
+  onChangePalette: (mode: OrbPaletteMode) => void;
   agents: CopernicAgent[];
   lockedAgentId: string | null;
   onLockAgent: (id: string | null) => void;
   onAgentsUpdated: (agents: CopernicAgent[]) => void;
+  extensions: CopernicExtensionsState;
+  onSaveExtensions: (next: CopernicExtensionsState) => void;
+  memories: ImportedMemoryProfile[];
+  onImportMemory: (sourceName: string, content: string) => Promise<void>;
+  onDeleteMemory: (id: string) => Promise<void>;
   telemetry: TelemetryData | null;
   mobileTransport: 'wifi' | 'bluetooth' | 'disconnected';
   onChangeMobileTransport: (mode: 'wifi' | 'bluetooth' | 'disconnected') => void;
-  callActive: boolean;
-  onToggleCall: () => void;
+  callState: CallSessionState;
+  onInitiatePcToPhoneCall: () => void;
+  onSimulateIncomingPhoneCall: () => void;
+  onEndCall: () => void;
   onOrbStateChange: (state: OrbState) => void;
   startupEnabled: boolean;
   onToggleStartup: (enabled: boolean) => void;
+  onboardingCompleted: boolean;
+  onOpenOnboarding: () => void;
+  onOpenQrModal: () => void;
   onRunPrompt: (prompt: string) => void;
+}
+
+async function safeJson<T>(res: Response): Promise<T> {
+  const raw = await res.text();
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new Error(raw.startsWith('<') ? `Réponse serveur inattendue (HTTP ${res.status})` : raw || `HTTP ${res.status}`);
+  }
 }
 
 export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
@@ -62,17 +120,32 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   activeTab,
   onChangeTab,
   onClose,
+  preferences,
+  onUpdatePreferences,
+  onTestVoice,
+  paletteMode,
+  onChangePalette,
   agents,
   lockedAgentId,
   onLockAgent,
   onAgentsUpdated,
+  extensions,
+  onSaveExtensions,
+  memories,
+  onImportMemory,
+  onDeleteMemory,
   telemetry,
   mobileTransport,
   onChangeMobileTransport,
-  callActive,
-  onToggleCall,
+  callState,
+  onInitiatePcToPhoneCall,
+  onSimulateIncomingPhoneCall,
+  onEndCall,
   startupEnabled,
   onToggleStartup,
+  onboardingCompleted,
+  onOpenOnboarding,
+  onOpenQrModal,
   onRunPrompt,
 }) => {
   const [keys, setKeys] = useState<Record<string, string>>({});
@@ -81,16 +154,34 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   const [opencodeUrl, setOpencodeUrl] = useState(MULTI_API_PROVIDERS.opencode.baseUrl);
   const [opencodeTask, setOpencodeTask] = useState('');
   const [recordingScreen, setRecordingScreen] = useState(false);
-  const [mobileViewMode, setMobileViewMode] = useState<'call' | 'webcam' | 'screen' | 'telemetry'>('call');
+  const [mobileViewMode, setMobileViewMode] = useState<'call' | 'telemetry' | 'webcam' | 'screen'>('call');
   const [repoFiles, setRepoFiles] = useState<MonorepoFile[]>([]);
   const [selectedRepoFile, setSelectedRepoFile] = useState<MonorepoFile | null>(null);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const [importFeedback, setImportFeedback] = useState<string>('');
+  const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
+
+  // Form states for MCP / Skills / Services / Memory
+  const [newMcpName, setNewMcpName] = useState('');
+  const [newMcpTransport, setNewMcpTransport] = useState<'stdio' | 'sse' | 'http'>('stdio');
+  const [newMcpEndpoint, setNewMcpEndpoint] = useState('');
+  const [mcpTestMsg, setMcpTestMsg] = useState<Record<string, string>>({});
+
+  const [newSkillName, setNewSkillName] = useState('');
+  const [newSkillTrigger, setNewSkillTrigger] = useState('');
+  const [newSkillInstr, setNewSkillInstr] = useState('');
+
+  const [newSvcName, setNewSvcName] = useState('');
+  const [newSvcEndpoint, setNewSvcEndpoint] = useState('');
+
+  const [memorySourceName, setMemorySourceName] = useState('chatgpt-export.json');
+  const [memoryRawText, setMemoryRawText] = useState('');
+  const [memoryFeedback, setMemoryFeedback] = useState('');
 
   useEffect(() => {
     if (!isOpen) return;
     fetch('/api/providers')
-      .then((r) => r.json())
+      .then((r) => safeJson<{ providers?: Array<{ id: string; configured: boolean }> }>(r))
       .then((data) => {
         const map: Record<string, boolean> = {};
         for (const p of data.providers || []) {
@@ -99,14 +190,23 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
         setProviderStatus(map);
       })
       .catch(() => {});
+
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      const loadVoices = () => {
+        setAvailableVoices(window.speechSynthesis.getVoices());
+      };
+      loadVoices();
+      window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
+      return () => window.speechSynthesis.removeEventListener('voiceschanged', loadVoices);
+    }
   }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen || activeTab !== 'repo' || repoFiles.length > 0) return;
     fetch('/api/monorepo/files')
-      .then((r) => r.json())
+      .then((r) => safeJson<{ files?: MonorepoFile[] }>(r))
       .then((data) => {
-        const list = (data.files || []) as MonorepoFile[];
+        const list = data.files || [];
         setRepoFiles(list);
         if (list.length > 0) setSelectedRepoFile(list[0]);
       })
@@ -116,54 +216,143 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   if (!isOpen) return null;
 
   const saveKeys = async () => {
-    const res = await fetch('/api/providers/keys', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ keys }),
-    });
-    const data = await res.json();
-    const map: Record<string, boolean> = {};
-    for (const p of data.providers || []) map[p.id] = Boolean(p.configured);
-    setProviderStatus(map);
-    setTestResults((prev) => ({ ...prev, _saved: 'Clés enregistrées dans la session chiffrée.' }));
+    try {
+      const res = await fetch('/api/providers/keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keys }),
+      });
+      const data = await safeJson<{ providers?: Array<{ id: string; configured: boolean }> }>(res);
+      const map: Record<string, boolean> = {};
+      for (const p of data.providers || []) map[p.id] = Boolean(p.configured);
+      setProviderStatus(map);
+      setTestResults((prev) => ({ ...prev, _saved: 'Clés enregistrées dans la session chiffrée.' }));
+    } catch (err) {
+      setTestResults((prev) => ({ ...prev, _saved: `Erreur: ${(err as Error).message}` }));
+    }
   };
 
   const testProvider = async (prov: ProviderId) => {
     const cfg = MULTI_API_PROVIDERS[prov];
     setTestResults((prev) => ({ ...prev, [prov]: 'Test en cours...' }));
-    const res = await fetch('/api/providers/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        provider: prov,
-        apiKey: keys[cfg.envKey],
-        baseUrl: prov === 'opencode' ? opencodeUrl : undefined,
-      }),
-    });
-    const data = await res.json();
-    setTestResults((prev) => ({
-      ...prev,
-      [prov]: data.ok ? `Connecté (${data.reply || 'HTTP 200'})` : `Échec: ${data.error || data.status}`,
-    }));
+    try {
+      const res = await fetch('/api/providers/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: prov,
+          apiKey: keys[cfg.envKey],
+          baseUrl: prov === 'opencode' ? opencodeUrl : undefined,
+        }),
+      });
+      const data = await safeJson<{ ok?: boolean; reply?: string; error?: string; status?: number }>(res);
+      setTestResults((prev) => ({
+        ...prev,
+        [prov]: data.ok ? `Connecté (${data.reply || 'HTTP 200'})` : `Échec: ${data.error || data.status}`,
+      }));
+    } catch (err) {
+      setTestResults((prev) => ({ ...prev, [prov]: `Échec: ${(err as Error).message}` }));
+    }
   };
 
-  const handleImportAgentFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const content = await file.text();
-    const res = await fetch('/api/agents/import', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filename: file.name, content }),
-    });
-    const data = await res.json();
-    if (res.ok && data.agents) {
-      onAgentsUpdated(data.agents);
-      setImportFeedback(`Agent "${data.agent?.name || file.name}" importé dans /agents.`);
-    } else {
-      setImportFeedback(data.error || 'Erreur lors de l’import.');
+  const handleImportAgentFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    let latestAgents: CopernicAgent[] | null = null;
+    let importedCount = 0;
+    let lastError = '';
+
+    for (const file of files) {
+      try {
+        const content = await file.text();
+        const res = await fetch('/api/agents/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: file.name, content }),
+        });
+        const data = await safeJson<{ agents?: CopernicAgent[]; error?: string }>(res);
+        if (res.ok && data.agents) {
+          latestAgents = data.agents;
+          importedCount += 1;
+        } else {
+          lastError = data.error || `Erreur sur ${file.name}`;
+        }
+      } catch (err) {
+        lastError = (err as Error).message;
+      }
+    }
+
+    if (latestAgents) onAgentsUpdated(latestAgents);
+    if (importedCount > 0) {
+      setImportFeedback(`${importedCount} fichier(s) agent importé(s) dans /agents.`);
+    } else if (lastError) {
+      setImportFeedback(lastError);
     }
     e.target.value = '';
+  };
+
+  const handleDeleteAgent = async (agentId: string) => {
+    try {
+      const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' });
+      const data = await safeJson<{ agents?: CopernicAgent[]; error?: string }>(res);
+      if (res.ok && data.agents) {
+        onAgentsUpdated(data.agents);
+        if (lockedAgentId === agentId) onLockAgent(null);
+        setImportFeedback(`Agent "${agentId}" supprimé.`);
+      }
+    } catch (err) {
+      setImportFeedback((err as Error).message);
+    }
+  };
+
+  const handleImportSkillFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    const added: CopernicSkill[] = [];
+    for (const f of files) {
+      const text = await f.text();
+      added.push({
+        id: `skill-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: f.name.replace(/\.(md|txt)$/i, ''),
+        description: `Skill importé (${f.name})`,
+        trigger: 'auto',
+        instructions: text.slice(0, 600),
+        enabled: true,
+      });
+    }
+    onSaveExtensions({ ...extensions, skills: [...added, ...extensions.skills] });
+    e.target.value = '';
+  };
+
+  const handleImportMemoryFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    let count = 0;
+    for (const file of files) {
+      const text = await file.text();
+      await onImportMemory(file.name, text);
+      count += 1;
+    }
+    setMemoryFeedback(`${count} historique(s) de conversation assimilé(s) dans la mémoire de Copernic.`);
+    e.target.value = '';
+  };
+
+  const testMcpServer = async (mcp: McpServerConfig) => {
+    setMcpTestMsg((prev) => ({ ...prev, [mcp.id]: 'Vérification...' }));
+    try {
+      const res = await fetch('/api/extensions/mcp/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: mcp.endpoint, transport: mcp.transport }),
+      });
+      const data = await safeJson<{ ok?: boolean; status?: string | number; error?: string }>(res);
+      setMcpTestMsg((prev) => ({
+        ...prev,
+        [mcp.id]: data.ok ? `OK (${data.status ?? 'connecté'})` : `Échec: ${data.error || data.status}`,
+      }));
+    } catch (err) {
+      setMcpTestMsg((prev) => ({ ...prev, [mcp.id]: (err as Error).message }));
+    }
   };
 
   const copyRepoFile = async () => {
@@ -174,9 +363,12 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   };
 
   const tabs: Array<{ id: ControlCenterTab; label: string; icon: React.ReactNode }> = [
-    { id: 'providers', label: 'Routeur Multi-API & OpenCode', icon: <KeyRound className="h-3.5 w-3.5" /> },
+    { id: 'general', label: 'Personnalisation & Voix', icon: <Sliders className="h-3.5 w-3.5" /> },
+    { id: 'providers', label: 'API & Modèles', icon: <KeyRound className="h-3.5 w-3.5" /> },
+    { id: 'extensions', label: 'MCP, Plugins & Skills', icon: <Plug className="h-3.5 w-3.5" /> },
+    { id: 'memory', label: 'Mémoire & Discussions IA', icon: <BrainCircuit className="h-3.5 w-3.5" /> },
     { id: 'agents', label: 'Agents (.md / .json)', icon: <Bot className="h-3.5 w-3.5" /> },
-    { id: 'android', label: 'Compagnon Android', icon: <Smartphone className="h-3.5 w-3.5" /> },
+    { id: 'android', label: 'Téléphone & QR', icon: <Smartphone className="h-3.5 w-3.5" /> },
     { id: 'design', label: 'Design System & UML', icon: <Code2 className="h-3.5 w-3.5" /> },
     { id: 'repo', label: 'Dépôt copernic-ai', icon: <FolderGit2 className="h-3.5 w-3.5" /> },
   ];
@@ -185,24 +377,24 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Centre de contrôle Copernic"
+      aria-label="Paramètres Copernic"
       className="fixed inset-0 z-40 flex items-center justify-center bg-black/85 p-3 sm:p-6"
     >
-      <div className="flex h-[min(88vh,860px)] w-full max-w-6xl flex-col rounded-2xl border border-white/15 bg-[#07090e] text-white shadow-2xl overflow-hidden">
+      <div className="flex h-[min(90vh,860px)] w-full max-w-6xl flex-col rounded-2xl border border-white/15 bg-[#07090e] text-white shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/10 px-6 py-4">
           <div>
             <h2 className="font-display text-lg font-semibold text-white">
-              Centre de Contrôle & Architecture Copernic
+              Paramètres de Copernic
             </h2>
             <p className="text-xs text-slate-400">
-              Routeur Multi-API, OpenCode CLI, Agents /agents, Compagnon Android, Design System & Dépôt GitHub
+              Identité, voix, serveurs MCP, services, plugins, skills, mémoire IA, agents et liaison téléphone Android.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Fermer le centre de contrôle"
+            aria-label="Fermer les paramètres"
             className="rounded-lg border border-white/15 p-2 text-slate-300 hover:bg-white/10 hover:text-white"
           >
             <X className="h-4 w-4" />
@@ -216,7 +408,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
               key={t.id}
               type="button"
               onClick={() => onChangeTab(t.id)}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium whitespace-nowrap transition-colors ${
+              className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium whitespace-nowrap transition-colors ${
                 activeTab === t.id
                   ? 'bg-white text-black'
                   : 'text-slate-300 hover:bg-white/10 hover:text-white'
@@ -230,29 +422,232 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6">
-          {/* TAB 1: MULTI-API & OPENCODE */}
-          {activeTab === 'providers' && (
-            <div className="space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/10 bg-black p-4">
-                <div>
-                  <h3 className="font-display text-sm font-semibold text-white">
-                    Démarrage automatique sous Windows
-                  </h3>
-                  <p className="text-xs text-slate-400">
-                    Active le lancement de Copernic au démarrage de la session (HKCU\...\Run / Electron LoginItem).
+          {/* TAB 1: GENERAL / PERSONALISATION / VOIX / LANGUE / WINDOWS */}
+          {activeTab === 'general' && (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+              {/* Identity & Language */}
+              <div className="rounded-xl border border-white/10 bg-black p-5 space-y-4">
+                <h3 className="font-display text-sm font-semibold text-white">
+                  Identité, Salutation Micro & Langue
+                </h3>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="pref-user-title" className="block text-xs font-medium text-slate-300">
+                    Comment Copernic doit-il vous appeler ?
+                  </label>
+                  <input
+                    id="pref-user-title"
+                    type="text"
+                    value={preferences.userTitle}
+                    onChange={(e) => onUpdatePreferences({ userTitle: e.target.value })}
+                    placeholder="Ex: Patron, Sir, Abdoul, Commandant..."
+                    className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  />
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {['Patron', 'Sir', 'Commandant', 'Chef'].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => onUpdatePreferences({ userTitle: preset })}
+                        className={`rounded-md border px-2.5 py-1 text-[11px] transition-colors ${
+                          preferences.userTitle === preset
+                            ? 'border-cyan-400 bg-cyan-400/15 text-cyan-200'
+                            : 'border-white/10 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 pt-1">
+                  <label htmlFor="pref-wake-greeting" className="block text-xs font-medium text-slate-300">
+                    Phrase d&apos;accueil prononcée à l&apos;activation du micro
+                  </label>
+                  <input
+                    id="pref-wake-greeting"
+                    type="text"
+                    value={preferences.wakeGreeting}
+                    onChange={(e) => onUpdatePreferences({ wakeGreeting: e.target.value })}
+                    placeholder="Welcome Sir"
+                    className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-cyan-200 focus:border-cyan-400 focus:outline-none"
+                  />
+                  <p className="text-[11px] text-slate-400">
+                    Par défaut <span className="font-mono text-white">Welcome Sir</span> (prononcé en anglais au démarrage du micro même si la langue globale reste en français).
                   </p>
                 </div>
-                <label className="inline-flex items-center gap-2.5 cursor-pointer text-xs font-medium">
-                  <input
-                    type="checkbox"
-                    checked={startupEnabled}
-                    onChange={(e) => onToggleStartup(e.target.checked)}
-                    className="h-4 w-4 accent-sky-400"
-                  />
-                  <span>{startupEnabled ? 'Activé au démarrage' : 'Désactivé'}</span>
-                </label>
+
+                <div className="space-y-1.5 pt-2">
+                  <label htmlFor="pref-language" className="block text-xs font-medium text-slate-300">
+                    Langue globale de Copernic (Écoute & Réponses)
+                  </label>
+                  <select
+                    id="pref-language"
+                    value={preferences.language}
+                    onChange={(e) =>
+                      onUpdatePreferences({ language: e.target.value as CopernicPreferences['language'] })
+                    }
+                    className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  >
+                    <option value="fr-FR">Français (fr-FR)</option>
+                    <option value="en-US">English (en-US)</option>
+                    <option value="es-ES">Español (es-ES)</option>
+                    <option value="de-DE">Deutsch (de-DE)</option>
+                  </select>
+                </div>
+
+                <div className="space-y-2 pt-2 border-t border-white/10">
+                  <span className="block text-xs font-medium text-slate-300">
+                    Apparence de l&apos;orbe 3D
+                  </span>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onChangePalette('spectral')}
+                      className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium ${
+                        paletteMode === 'spectral'
+                          ? 'border-cyan-400 bg-cyan-400/15 text-cyan-200'
+                          : 'border-white/15 text-slate-300 hover:bg-white/10'
+                      }`}
+                    >
+                      Cyan Spectral (Référence)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onChangePalette('monochrome')}
+                      className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium ${
+                        paletteMode === 'monochrome'
+                          ? 'border-white bg-white/15 text-white'
+                          : 'border-white/15 text-slate-300 hover:bg-white/10'
+                      }`}
+                    >
+                      Blanc Pur Monochrome
+                    </button>
+                  </div>
+                </div>
               </div>
 
+              {/* Voice Synthesis Settings */}
+              <div className="rounded-xl border border-white/10 bg-black p-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-display text-sm font-semibold text-white">
+                    Voix de réponse (SAPI5 / Synthèse)
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={onTestVoice}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-black hover:bg-slate-200"
+                  >
+                    <Volume2 className="h-3.5 w-3.5" />
+                    <span>Tester la voix</span>
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="pref-voice-name" className="block text-xs font-medium text-slate-300">
+                    Voix système Windows / Navigateur
+                  </label>
+                  <select
+                    id="pref-voice-name"
+                    value={preferences.voiceName}
+                    onChange={(e) => onUpdatePreferences({ voiceName: e.target.value })}
+                    className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  >
+                    <option value="">Voix automatique selon la langue</option>
+                    {availableVoices.map((v) => (
+                      <option key={v.name} value={v.name}>
+                        {v.name} ({v.lang})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <div className="flex justify-between text-xs">
+                      <label htmlFor="pref-voice-rate" className="text-slate-300">Vitesse</label>
+                      <span className="font-mono text-cyan-300">{preferences.voiceRate.toFixed(2)}x</span>
+                    </div>
+                    <input
+                      id="pref-voice-rate"
+                      type="range"
+                      min="0.7"
+                      max="1.5"
+                      step="0.05"
+                      value={preferences.voiceRate}
+                      onChange={(e) => onUpdatePreferences({ voiceRate: parseFloat(e.target.value) })}
+                      className="w-full accent-cyan-400"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="flex justify-between text-xs">
+                      <label htmlFor="pref-voice-pitch" className="text-slate-300">Hauteur (Pitch)</label>
+                      <span className="font-mono text-cyan-300">{preferences.voicePitch.toFixed(2)}</span>
+                    </div>
+                    <input
+                      id="pref-voice-pitch"
+                      type="range"
+                      min="0.7"
+                      max="1.3"
+                      step="0.05"
+                      value={preferences.voicePitch}
+                      onChange={(e) => onUpdatePreferences({ voicePitch: parseFloat(e.target.value) })}
+                      className="w-full accent-cyan-400"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 border-t border-white/10 pt-3">
+                  <label className="flex items-center justify-between cursor-pointer text-xs">
+                    <div>
+                      <div className="font-medium text-white">Écoute continue par mot-clé « Copernic »</div>
+                      <div className="text-[11px] text-slate-400">Déclenche l&apos;assistant uniquement si le mot-clé est prononcé</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={preferences.wakeWordEnabled}
+                      onChange={(e) => onUpdatePreferences({ wakeWordEnabled: e.target.checked })}
+                      className="h-4 w-4 accent-cyan-400"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between cursor-pointer text-xs">
+                    <div>
+                      <div className="font-medium text-white">Lancer Copernic au démarrage de Windows</div>
+                      <div className="text-[11px] text-slate-400">Registre HKCU\...\Run & app.setLoginItemSettings()</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={startupEnabled}
+                      onChange={(e) => onToggleStartup(e.target.checked)}
+                      className="h-4 w-4 accent-cyan-400"
+                    />
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenOnboarding();
+                    }}
+                    className="mt-2 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-white/15 bg-[#090c12] px-4 py-2.5 text-xs font-medium text-slate-200 hover:border-white/30 hover:text-white"
+                  >
+                    <ShieldCheck className="h-4 w-4 text-cyan-400" />
+                    <span>
+                      {onboardingCompleted
+                        ? 'Revoir les permissions Windows (UAC, Micro, Caméra, Pare-feu)'
+                        : 'Lancer l’assistant d’initialisation Windows (5 étapes)'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: MULTI-API & OPENCODE */}
+          {activeTab === 'providers' && (
+            <div className="space-y-6">
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 {Object.values(MULTI_API_PROVIDERS).map((prov) => (
                   <div
@@ -275,7 +670,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                       onChange={(e) => setKeys((prev) => ({ ...prev, [prov.envKey]: e.target.value }))}
                       placeholder={`Coller ${prov.envKey}...`}
                       aria-label={`Clé API ${prov.label}`}
-                      className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 font-mono text-xs text-white placeholder:text-slate-600 focus:border-sky-400 focus:outline-none"
+                      className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 font-mono text-xs text-white placeholder:text-slate-600 focus:border-cyan-400 focus:outline-none"
                     />
 
                     {prov.id === 'opencode' && (
@@ -284,7 +679,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                         value={opencodeUrl}
                         onChange={(e) => setOpencodeUrl(e.target.value)}
                         aria-label="Endpoint OpenCode Zen"
-                        className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 font-mono text-xs text-sky-200 focus:border-sky-400 focus:outline-none"
+                        className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 font-mono text-xs text-cyan-200 focus:border-cyan-400 focus:outline-none"
                       />
                     )}
 
@@ -297,7 +692,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                         Tester la connexion
                       </button>
                       {testResults[prov.id] && (
-                        <span className="text-[11px] text-sky-300 truncate">{testResults[prov.id]}</span>
+                        <span className="text-[11px] text-cyan-300 truncate">{testResults[prov.id]}</span>
                       )}
                     </div>
                   </div>
@@ -305,7 +700,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/10 pt-4">
-                <span className="text-xs text-sky-300">{testResults._saved || ''}</span>
+                <span className="text-xs text-cyan-300">{testResults._saved || ''}</span>
                 <button
                   type="button"
                   onClick={saveKeys}
@@ -315,10 +710,9 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                 </button>
               </div>
 
-              {/* OpenCode CLI Bridge */}
-              <div className="rounded-xl border border-sky-400/30 bg-black p-4 space-y-3">
+              <div className="rounded-xl border border-cyan-400/30 bg-black p-4 space-y-3">
                 <h4 className="font-display text-sm font-semibold text-white">
-                  Pont CLI Local OpenCode (<span className="font-mono text-sky-300">opencode run</span>)
+                  Pont CLI Local OpenCode (<span className="font-mono text-cyan-300">opencode run</span>)
                 </h4>
                 <p className="text-xs text-slate-400">
                   Délègue des tâches complexes de développement au CLI local OpenCode et diffuse les logs dans le HUD.
@@ -329,7 +723,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                     value={opencodeTask}
                     onChange={(e) => setOpencodeTask(e.target.value)}
                     placeholder="Ex: Auditer le module WebRTC et générer les tests..."
-                    className="flex-1 rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-sky-400 focus:outline-none"
+                    className="flex-1 rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
                   />
                   <button
                     type="button"
@@ -339,7 +733,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                       setOpencodeTask('');
                       onClose();
                     }}
-                    className="rounded-lg bg-sky-400 px-4 py-2 text-xs font-semibold text-black hover:bg-sky-300"
+                    className="rounded-lg bg-cyan-400 px-4 py-2 text-xs font-semibold text-black hover:bg-cyan-300"
                   >
                     Exécuter via OpenCode
                   </button>
@@ -348,16 +742,464 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
             </div>
           )}
 
-          {/* TAB 2: AGENTS MODULAIRES */}
+          {/* TAB 3: MCP, PLUGINS, SKILLS & SERVICES */}
+          {activeTab === 'extensions' && (
+            <div className="space-y-6">
+              {/* MCP Servers */}
+              <section className="rounded-xl border border-white/10 bg-black p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-display text-sm font-semibold text-white flex items-center gap-2">
+                      <Plug className="h-4 w-4 text-cyan-400" />
+                      Serveurs MCP (Model Context Protocol)
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Connectez des serveurs MCP (stdio, SSE ou HTTP) pour exposer vos outils locaux et distants à Copernic.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                  <input
+                    type="text"
+                    value={newMcpName}
+                    onChange={(e) => setNewMcpName(e.target.value)}
+                    placeholder="Nom (ex: Postgres MCP)"
+                    className="rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  />
+                  <select
+                    value={newMcpTransport}
+                    onChange={(e) => setNewMcpTransport(e.target.value as 'stdio' | 'sse' | 'http')}
+                    className="rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  >
+                    <option value="stdio">stdio (commande locale)</option>
+                    <option value="sse">SSE (URL flux)</option>
+                    <option value="http">HTTP Streamable</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={newMcpEndpoint}
+                    onChange={(e) => setNewMcpEndpoint(e.target.value)}
+                    placeholder="Commande ou URL MCP..."
+                    className="rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 font-mono text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newMcpName.trim() || !newMcpEndpoint.trim()) return;
+                      const created: McpServerConfig = {
+                        id: `mcp-${Date.now()}`,
+                        name: newMcpName.trim(),
+                        transport: newMcpTransport,
+                        endpoint: newMcpEndpoint.trim(),
+                        enabled: true,
+                        status: 'idle',
+                      };
+                      onSaveExtensions({ ...extensions, mcpServers: [...extensions.mcpServers, created] });
+                      setNewMcpName('');
+                      setNewMcpEndpoint('');
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-white px-3 py-2 text-xs font-semibold text-black hover:bg-slate-200"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Ajouter MCP</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {extensions.mcpServers.map((mcp) => (
+                    <div
+                      key={mcp.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#090c12] px-3.5 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 font-medium text-white">
+                          <span>{mcp.name}</span>
+                          <span className="font-mono text-[10px] text-cyan-300 uppercase">{mcp.transport}</span>
+                          {mcpTestMsg[mcp.id] && (
+                            <span className="text-[11px] text-slate-300">· {mcpTestMsg[mcp.id]}</span>
+                          )}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-400 truncate">{mcp.endpoint}</div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => testMcpServer(mcp)}
+                          className="rounded border border-white/15 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-white/10"
+                        >
+                          Tester
+                        </button>
+                        <input
+                          type="checkbox"
+                          checked={mcp.enabled}
+                          aria-label={`Activer ${mcp.name}`}
+                          onChange={(e) => {
+                            const updated = extensions.mcpServers.map((m) =>
+                              m.id === mcp.id ? { ...m, enabled: e.target.checked } : m,
+                            );
+                            onSaveExtensions({ ...extensions, mcpServers: updated });
+                          }}
+                          className="h-4 w-4 accent-cyan-400"
+                        />
+                        <button
+                          type="button"
+                          aria-label={`Supprimer ${mcp.name}`}
+                          onClick={() =>
+                            onSaveExtensions({
+                              ...extensions,
+                              mcpServers: extensions.mcpServers.filter((m) => m.id !== mcp.id),
+                            })
+                          }
+                          className="rounded p-1 text-slate-400 hover:text-red-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {/* Plugins & Services */}
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                <section className="rounded-xl border border-white/10 bg-black p-5 space-y-3">
+                  <h3 className="font-display text-sm font-semibold text-white flex items-center gap-2">
+                    <Wrench className="h-4 w-4 text-cyan-400" />
+                    Plugins Natifs Windows & Matériel
+                  </h3>
+                  <div className="space-y-2">
+                    {extensions.plugins.map((plug) => (
+                      <label
+                        key={plug.id}
+                        className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#090c12] px-3.5 py-2.5 cursor-pointer text-xs"
+                      >
+                        <div>
+                          <div className="font-medium text-white">
+                            {plug.name} <span className="text-[10px] text-slate-500">· {plug.category}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-400">{plug.description}</div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={plug.enabled}
+                          onChange={(e) => {
+                            const updated = extensions.plugins.map((p) =>
+                              p.id === plug.id ? { ...p, enabled: e.target.checked } : p,
+                            );
+                            onSaveExtensions({ ...extensions, plugins: updated });
+                          }}
+                          className="h-4 w-4 accent-cyan-400"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="rounded-xl border border-white/10 bg-black p-5 space-y-3">
+                  <h3 className="font-display text-sm font-semibold text-white flex items-center gap-2">
+                    <Radio className="h-4 w-4 text-cyan-400" />
+                    Services Externes & Webhooks
+                  </h3>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newSvcName}
+                      onChange={(e) => setNewSvcName(e.target.value)}
+                      placeholder="Service (ex: Notion, Slack)"
+                      className="w-40 rounded-lg border border-white/15 bg-[#090c12] px-2.5 py-1.5 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={newSvcEndpoint}
+                      onChange={(e) => setNewSvcEndpoint(e.target.value)}
+                      placeholder="Endpoint URL..."
+                      className="flex-1 rounded-lg border border-white/15 bg-[#090c12] px-2.5 py-1.5 font-mono text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!newSvcName.trim() || !newSvcEndpoint.trim()) return;
+                        const created: ExternalServiceConfig = {
+                          id: `svc-${Date.now()}`,
+                          name: newSvcName.trim(),
+                          endpoint: newSvcEndpoint.trim(),
+                          tokenConfigured: true,
+                          enabled: true,
+                        };
+                        onSaveExtensions({ ...extensions, services: [...extensions.services, created] });
+                        setNewSvcName('');
+                        setNewSvcEndpoint('');
+                      }}
+                      className="rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-black hover:bg-slate-200"
+                    >
+                      Ajouter
+                    </button>
+                  </div>
+                  <div className="space-y-2">
+                    {extensions.services.map((svc) => (
+                      <div
+                        key={svc.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#090c12] px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-white">{svc.name}</div>
+                          <div className="font-mono text-[11px] text-slate-400 truncate">{svc.endpoint}</div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={svc.enabled}
+                            aria-label={`Activer ${svc.name}`}
+                            onChange={(e) => {
+                              const updated = extensions.services.map((s) =>
+                                s.id === svc.id ? { ...s, enabled: e.target.checked } : s,
+                              );
+                              onSaveExtensions({ ...extensions, services: updated });
+                            }}
+                            className="h-4 w-4 accent-cyan-400"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSaveExtensions({
+                                ...extensions,
+                                services: extensions.services.filter((s) => s.id !== svc.id),
+                              })
+                            }
+                            className="rounded p-1 text-slate-400 hover:text-red-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </div>
+
+              {/* Skills */}
+              <section className="rounded-xl border border-white/10 bg-black p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-display text-sm font-semibold text-white flex items-center gap-2">
+                      <Sparkles className="h-4 w-4 text-cyan-400" />
+                      Skills & Procédures Personnalisées
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Injectez des compétences réutilisables (manuelles ou importées en `.md`) dans le contexte de Copernic.
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-white/20 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/10">
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Importer un Skill (.md / .txt)</span>
+                    <input type="file" accept=".md,.txt" multiple onChange={handleImportSkillFile} className="sr-only" />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                  <input
+                    type="text"
+                    value={newSkillName}
+                    onChange={(e) => setNewSkillName(e.target.value)}
+                    placeholder="Nom du skill"
+                    className="rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={newSkillTrigger}
+                    onChange={(e) => setNewSkillTrigger(e.target.value)}
+                    placeholder="Déclencheur (ex: audit, matin)"
+                    className="rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={newSkillInstr}
+                    onChange={(e) => setNewSkillInstr(e.target.value)}
+                    placeholder="Instructions précises..."
+                    className="rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newSkillName.trim() || !newSkillInstr.trim()) return;
+                      const created: CopernicSkill = {
+                        id: `skill-${Date.now()}`,
+                        name: newSkillName.trim(),
+                        description: newSkillTrigger.trim() || 'Skill personnalisé',
+                        trigger: newSkillTrigger.trim() || 'auto',
+                        instructions: newSkillInstr.trim(),
+                        enabled: true,
+                      };
+                      onSaveExtensions({ ...extensions, skills: [created, ...extensions.skills] });
+                      setNewSkillName('');
+                      setNewSkillTrigger('');
+                      setNewSkillInstr('');
+                    }}
+                    className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-black hover:bg-slate-200"
+                  >
+                    Ajouter le skill
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                  {extensions.skills.map((skill) => (
+                    <div
+                      key={skill.id}
+                      className="flex items-start justify-between gap-3 rounded-lg border border-white/10 bg-[#090c12] p-3 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-white">
+                          {skill.name} <span className="font-mono text-[10px] text-cyan-300">#{skill.trigger}</span>
+                        </div>
+                        <p className="mt-1 text-[11px] text-slate-300 line-clamp-2">{skill.instructions}</p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={skill.enabled}
+                          aria-label={`Activer skill ${skill.name}`}
+                          onChange={(e) => {
+                            const updated = extensions.skills.map((s) =>
+                              s.id === skill.id ? { ...s, enabled: e.target.checked } : s,
+                            );
+                            onSaveExtensions({ ...extensions, skills: updated });
+                          }}
+                          className="h-4 w-4 accent-cyan-400"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSaveExtensions({
+                              ...extensions,
+                              skills: extensions.skills.filter((s) => s.id !== skill.id),
+                            })
+                          }
+                          className="rounded p-1 text-slate-400 hover:text-red-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* TAB 4: MEMORY & PREVIOUS AI CONVERSATIONS */}
+          {activeTab === 'memory' && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/10 bg-black p-5">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-white">
+                    Importer vos discussions avec d&apos;autres IA (ChatGPT, Claude, Gemini)
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Copernic extrait les préférences, projets et habitudes depuis vos exports `.json`, `.md` ou `.txt` pour mieux vous connaître dès la première requête.
+                  </p>
+                </div>
+                <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-slate-200">
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>Importer un export (.json / .md / .txt)</span>
+                  <input
+                    type="file"
+                    accept=".json,.md,.txt"
+                    multiple
+                    onChange={handleImportMemoryFiles}
+                    className="sr-only"
+                  />
+                </label>
+              </div>
+
+              {memoryFeedback && (
+                <div className="rounded-lg border border-cyan-400/40 bg-cyan-400/10 px-4 py-2.5 text-xs text-cyan-200">
+                  {memoryFeedback}
+                </div>
+              )}
+
+              <div className="rounded-xl border border-white/10 bg-black p-5 space-y-3">
+                <h4 className="text-xs font-semibold text-slate-200">
+                  Ou coller un extrait de discussion / profil personnel
+                </h4>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={memorySourceName}
+                    onChange={(e) => setMemorySourceName(e.target.value)}
+                    placeholder="Source (ex: ChatGPT-2025.json)"
+                    className="w-56 rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!memoryRawText.trim()) return;
+                      await onImportMemory(memorySourceName.trim() || 'notes.txt', memoryRawText);
+                      setMemoryRawText('');
+                      setMemoryFeedback('Mémoire ajoutée au contexte persistant de Copernic.');
+                    }}
+                    className="rounded-lg bg-cyan-400 px-4 py-2 text-xs font-semibold text-black hover:bg-cyan-300"
+                  >
+                    Assimiler dans la mémoire
+                  </button>
+                </div>
+                <textarea
+                  rows={3}
+                  value={memoryRawText}
+                  onChange={(e) => setMemoryRawText(e.target.value)}
+                  placeholder="Collez ici une conversation passée ou vos préférences techniques..."
+                  className="w-full rounded-lg border border-white/15 bg-[#090c12] p-3 text-xs text-white placeholder:text-slate-600 focus:border-cyan-400 focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-3">
+                <div className="text-xs font-medium text-slate-300">
+                  Profils mémorisés ({memories.length})
+                </div>
+                {memories.length === 0 ? (
+                  <div className="rounded-xl border border-white/10 bg-black p-5 text-xs text-slate-500">
+                    Aucune discussion importée pour l&apos;instant. Importez un fichier ou collez un extrait ci-dessus.
+                  </div>
+                ) : (
+                  memories.map((mem) => (
+                    <div
+                      key={mem.id}
+                      className="flex items-start justify-between gap-4 rounded-xl border border-white/10 bg-black p-4 text-xs"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-cyan-300">{mem.sourceName}</span>
+                          <span className="font-mono text-[10px] text-slate-500">
+                            {mem.messageCount} entrées · {new Date(mem.importedAt).toLocaleDateString('fr-FR')}
+                          </span>
+                        </div>
+                        <p className="text-slate-300 leading-relaxed">{mem.summary}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteMemory(mem.id)}
+                        aria-label={`Supprimer ${mem.sourceName}`}
+                        className="rounded p-1.5 text-slate-400 hover:bg-white/10 hover:text-red-400 shrink-0"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 5: AGENTS MODULAIRES */}
           {activeTab === 'agents' && (
             <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/10 bg-black p-4">
                 <div>
                   <h3 className="font-display text-sm font-semibold text-white">
-                    Dossier surveillé <span className="font-mono text-sky-300">/agents</span> ({agents.length} agents)
+                    Dossier surveillé <span className="font-mono text-cyan-300">/agents</span> ({agents.length} agents)
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Copernic orchestre et route automatiquement vers l&apos;agent .md (YAML) ou .json le plus adapté.
+                    Importez vos propres fichiers `.md` (YAML) ou `.json` depuis votre PC. Copernic affiche l&apos;agent actif dans le HUD.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -372,11 +1214,12 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                   )}
                   <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-slate-200">
                     <Upload className="h-3.5 w-3.5" />
-                    <span>Importer un agent (.md / .json)</span>
+                    <span>Importer mes agents (.md / .json)</span>
                     <input
                       type="file"
                       accept=".md,.json"
-                      onChange={handleImportAgentFile}
+                      multiple
+                      onChange={handleImportAgentFiles}
                       className="sr-only"
                     />
                   </label>
@@ -384,7 +1227,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
               </div>
 
               {importFeedback && (
-                <div className="rounded-lg border border-sky-400/40 bg-sky-400/10 px-4 py-2.5 text-xs text-sky-200">
+                <div className="rounded-lg border border-cyan-400/40 bg-cyan-400/10 px-4 py-2.5 text-xs text-cyan-200">
                   {importFeedback}
                 </div>
               )}
@@ -396,7 +1239,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                     <div
                       key={agent.id}
                       className={`rounded-xl border p-4 space-y-2.5 bg-black ${
-                        isLocked ? 'border-sky-400' : 'border-white/10'
+                        isLocked ? 'border-cyan-400' : 'border-white/10'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -406,18 +1249,30 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                             {agent.filename} · {agent.provider} · {agent.model}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => onLockAgent(isLocked ? null : agent.id)}
-                          className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium ${
-                            isLocked
-                              ? 'border-sky-400 bg-sky-400/15 text-sky-200'
-                              : 'border-white/15 text-slate-300 hover:bg-white/10'
-                          }`}
-                        >
-                          <Lock className="h-3 w-3" />
-                          <span>{isLocked ? 'Verrouillé' : 'Verrouiller'}</span>
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onLockAgent(isLocked ? null : agent.id)}
+                            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium ${
+                              isLocked
+                                ? 'border-cyan-400 bg-cyan-400/15 text-cyan-200'
+                                : 'border-white/15 text-slate-300 hover:bg-white/10'
+                            }`}
+                          >
+                            <Lock className="h-3 w-3" />
+                            <span>{isLocked ? 'Verrouillé' : 'Verrouiller'}</span>
+                          </button>
+                          {agent.id !== 'orchestrator-core' && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteAgent(agent.id)}
+                              aria-label={`Supprimer ${agent.name}`}
+                              className="rounded-md border border-white/15 p-1 text-slate-400 hover:border-red-400/50 hover:text-red-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <p className="text-xs text-slate-300">{agent.description}</p>
                       <div className="text-[11px] text-slate-500 font-mono">
@@ -430,14 +1285,13 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
             </div>
           )}
 
-          {/* TAB 3: COMPAGNON ANDROID */}
+          {/* TAB 6: TELEPHONE & COMPAGNON ANDROID (QR + BIDIRECTIONAL CALLS) */}
           {activeTab === 'android' && (
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
-              {/* Mobile Phone Frame */}
               <div className="lg:col-span-5 mx-auto w-full max-w-[340px] rounded-[28px] border-2 border-white/20 bg-black p-4 space-y-4">
                 <div className="flex items-center justify-between border-b border-white/10 pb-2 text-xs">
                   <span className="font-display font-bold tracking-widest">COPERNIC MOBILE</span>
-                  <span className="font-mono text-[11px] text-sky-300">
+                  <span className="font-mono text-[11px] text-cyan-300">
                     {mobileTransport === 'wifi'
                       ? 'WI-FI WEBRTC'
                       : mobileTransport === 'bluetooth'
@@ -462,25 +1316,50 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                 </div>
 
                 {mobileViewMode === 'call' && (
-                  <div className="flex flex-col items-center py-6 space-y-4 text-center">
-                    <div className="flex h-28 w-28 items-center justify-center rounded-full border border-sky-400/40 bg-[#05080f]">
-                      <Radio className={`h-10 w-10 ${callActive ? 'text-sky-300' : 'text-white/70'}`} />
+                  <div className="flex flex-col items-center py-5 space-y-3.5 text-center">
+                    <div className="flex h-24 w-24 items-center justify-center rounded-full border border-cyan-400/40 bg-[#05080f]">
+                      <Radio className={`h-9 w-9 ${callState !== 'idle' ? 'text-cyan-300' : 'text-white/70'}`} />
                     </div>
                     <p className="text-xs text-slate-300">
-                      {callActive
-                        ? 'Flux audio bidirectionnel actif : votre voix mobile pilote le PC en direct.'
-                        : 'Lancez un appel vocal direct vers Copernic Windows.'}
+                      {callState === 'active'
+                        ? `Appel actif via ${mobileTransport === 'bluetooth' ? 'Bluetooth RFCOMM' : 'Wi-Fi WebRTC'}.`
+                        : callState === 'ringing_outgoing'
+                          ? 'Sonnerie sur votre téléphone Android...'
+                          : callState === 'ringing_incoming'
+                            ? 'Votre téléphone appelle Copernic PC...'
+                            : 'Appels bidirectionnels PC ↔ Android via Wi-Fi ou Bluetooth.'}
                     </p>
-                    <button
-                      type="button"
-                      onClick={onToggleCall}
-                      className={`inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-xs font-semibold ${
-                        callActive ? 'bg-red-500 text-white' : 'bg-white text-black'
-                      }`}
-                    >
-                      {callActive ? <PhoneOff className="h-4 w-4" /> : <Phone className="h-4 w-4" />}
-                      <span>{callActive ? 'Raccrocher' : 'Appeler Copernic'}</span>
-                    </button>
+                    <div className="flex flex-col w-full gap-2">
+                      {callState === 'idle' ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={onInitiatePcToPhoneCall}
+                            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-slate-200"
+                          >
+                            <PhoneCall className="h-4 w-4" />
+                            <span>Appeler mon téléphone (PC → Mobile)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={onSimulateIncomingPhoneCall}
+                            className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-white/20 px-4 py-2 text-xs font-medium text-white hover:bg-white/10"
+                          >
+                            <PhoneIncoming className="h-4 w-4 text-cyan-300" />
+                            <span>Appeler Copernic (Mobile → PC)</span>
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={onEndCall}
+                          className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-red-500 px-4 py-2 text-xs font-semibold text-white hover:bg-red-400"
+                        >
+                          <PhoneOff className="h-4 w-4" />
+                          <span>Raccrocher l&apos;appel</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -509,7 +1388,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
 
                 {mobileViewMode === 'webcam' && (
                   <div className="space-y-3 rounded-xl border border-white/10 bg-[#07090e] p-3 text-center">
-                    <Camera className="mx-auto h-10 w-10 text-sky-400" />
+                    <Camera className="mx-auto h-10 w-10 text-cyan-400" />
                     <p className="text-xs text-slate-300">
                       Flux WebRTC <span className="font-mono">WebcamVideoTrack</span> (24 FPS) prêt.
                     </p>
@@ -525,7 +1404,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
 
                 {mobileViewMode === 'screen' && (
                   <div className="space-y-3 rounded-xl border border-white/10 bg-[#07090e] p-3 text-center">
-                    <Monitor className="mx-auto h-10 w-10 text-sky-400" />
+                    <Monitor className="mx-auto h-10 w-10 text-cyan-400" />
                     <p className="text-xs text-slate-300">
                       Enregistreur Desktop Duplication (<span className="font-mono">ffmpeg mp4</span>)
                     </p>
@@ -543,27 +1422,41 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                 )}
               </div>
 
-              {/* Dual Protocol Switcher & Explanation */}
               <div className="lg:col-span-7 space-y-4">
                 <div className="rounded-xl border border-white/10 bg-black p-5 space-y-4">
-                  <h3 className="font-display text-base font-semibold text-white">
-                    Double Protocole Wi-Fi WebRTC & Bluetooth RFCOMM
-                  </h3>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <h3 className="font-display text-base font-semibold text-white">
+                      Appairage QR & Appels Wi-Fi / Bluetooth
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenQrModal();
+                      }}
+                      className="inline-flex items-center gap-2 rounded-lg bg-white px-3.5 py-2 text-xs font-semibold text-black hover:bg-slate-200"
+                    >
+                      <QrCode className="h-4 w-4" />
+                      <span>Connecter mon téléphone (QR Code)</span>
+                    </button>
+                  </div>
+
                   <p className="text-xs leading-relaxed text-slate-300">
-                    L&apos;application Android native (<span className="font-mono text-sky-300">/android-app/App.tsx</span>) maintient une liaison Wi-Fi haute vitesse pour la vidéo webcam/écran WebRTC et les appels vocaux, et bascule automatiquement sur le serveur Python Bluetooth RFCOMM si le réseau Wi-Fi est indisponible.
+                    Copernic peut vous appeler sur votre téléphone (alertes système, rappels, compte-rendu) et vous pouvez appeler Copernic depuis l&apos;application Android via <span className="font-mono text-cyan-300">Wi-Fi WebRTC</span> ou via le serveur <span className="font-mono text-violet-300">Bluetooth RFCOMM</span> (canal 4) lorsque vous êtes hors Wi-Fi.
                   </p>
+
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       onClick={() => onChangeMobileTransport('wifi')}
                       className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-medium ${
                         mobileTransport === 'wifi'
-                          ? 'border-sky-400 bg-sky-400/15 text-sky-200'
+                          ? 'border-cyan-400 bg-cyan-400/15 text-cyan-200'
                           : 'border-white/15 text-slate-300'
                       }`}
                     >
                       <Wifi className="h-4 w-4" />
-                      <span>Mode Wi-Fi WebRTC</span>
+                      <span>Canal Wi-Fi WebRTC</span>
                     </button>
                     <button
                       type="button"
@@ -575,7 +1468,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                       }`}
                     >
                       <Bluetooth className="h-4 w-4" />
-                      <span>Bascule Bluetooth RFCOMM</span>
+                      <span>Canal Bluetooth RFCOMM</span>
                     </button>
                   </div>
                 </div>
@@ -583,10 +1476,10 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
             </div>
           )}
 
-          {/* TAB 4: DESIGN SYSTEM & UML */}
+          {/* TAB 7: DESIGN SYSTEM & UML */}
           {activeTab === 'design' && <DesignSystemAndUml />}
 
-          {/* TAB 5: REPOSITORY EXPLORER */}
+          {/* TAB 8: REPOSITORY EXPLORER */}
           {activeTab === 'repo' && (
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 h-[62vh]">
               <div className="lg:col-span-4 rounded-xl border border-white/10 bg-black p-3 overflow-y-auto space-y-1">
@@ -611,7 +1504,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
 
               <div className="lg:col-span-8 flex flex-col rounded-xl border border-white/10 bg-black overflow-hidden">
                 <div className="flex items-center justify-between border-b border-white/10 px-4 py-2.5">
-                  <span className="font-mono text-xs text-sky-300">
+                  <span className="font-mono text-xs text-cyan-300">
                     {selectedRepoFile?.path || 'Sélectionnez un fichier'}
                   </span>
                   {selectedRepoFile && (
@@ -621,7 +1514,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                       className="inline-flex items-center gap-1.5 rounded-md border border-white/15 px-2.5 py-1 text-xs text-slate-200 hover:bg-white/10"
                     >
                       {copiedPath === selectedRepoFile.path ? (
-                        <Check className="h-3.5 w-3.5 text-sky-400" />
+                        <Check className="h-3.5 w-3.5 text-cyan-400" />
                       ) : (
                         <Copy className="h-3.5 w-3.5" />
                       )}

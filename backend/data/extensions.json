@@ -1,0 +1,69 @@
+{
+  "mcpServers": [
+    {
+      "id": "mcp-fs",
+      "name": "Filesystem MCP",
+      "transport": "stdio",
+      "endpoint": "npx -y @modelcontextprotocol/server-filesystem C:\\Users",
+      "enabled": true,
+      "status": "connected"
+    },
+    {
+      "id": "mcp-github",
+      "name": "GitHub MCP",
+      "transport": "stdio",
+      "endpoint": "npx -y @modelcontextprotocol/server-github",
+      "enabled": false,
+      "status": "idle"
+    }
+  ],
+  "plugins": [
+    {
+      "id": "plug-os",
+      "name": "Windows PowerShell & UAC",
+      "description": "Exécution de commandes système, fichiers et processus Windows",
+      "category": "Système",
+      "enabled": true
+    },
+    {
+      "id": "plug-vision",
+      "name": "Webcam & Screen Recorder",
+      "description": "Capture webcam OpenCV et enregistrement écran MP4",
+      "category": "Média",
+      "enabled": true
+    },
+    {
+      "id": "plug-bt",
+      "name": "Bluetooth RFCOMM Failover",
+      "description": "Appels et commandes vers Android hors réseau Wi-Fi",
+      "category": "Mobile",
+      "enabled": true
+    }
+  ],
+  "skills": [
+    {
+      "id": "skill-brief",
+      "name": "Synthèse vocale concise",
+      "description": "Réponses directes et fluides adaptées à la lecture SAPI5",
+      "trigger": "vocal",
+      "instructions": "Limite les réponses vocales à 2 ou 3 phrases claires et directes.",
+      "enabled": true
+    }
+  ],
+  "services": [
+    {
+      "id": "svc-opencode",
+      "name": "OpenCode CLI Bridge",
+      "endpoint": "local://opencode",
+      "tokenConfigured": true,
+      "enabled": true
+    },
+    {
+      "id": "svc-homeassistant",
+      "name": "Webhook / Domotique",
+      "endpoint": "http://localhost:8123/api/webhook",
+      "tokenConfigured": false,
+      "enabled": false
+    }
+  ]
+}

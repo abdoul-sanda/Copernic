@@ -1,7 +1,7 @@
 ---
 name: orchestrator-core
 description: Orchestrateur principal Copernic responsable du routage intelligent vers les sous-agents, du contrôle OS Windows et de la synthèse vocale.
-model: gemini-2.5-flash
+model: gemini-4-hydrogen
 provider: google
 tools:
   - execute_powershell

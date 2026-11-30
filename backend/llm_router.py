@@ -24,7 +24,7 @@ PROVIDERS = {
         "label": "Google Gemini",
         "env_key": "GEMINI_API_KEY",
         "base_url": "https://generativelanguage.googleapis.com",
-        "models": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+        "models": ["gemini-4-hydrogen", "gemini-3.1-flash-lite"],
     },
     "openrouter": {
         "label": "OpenRouter",
@@ -44,7 +44,7 @@ PROVIDERS = {
 class MultiLLMRouter:
     def __init__(self):
         self.active_provider = os.getenv("COPERNIC_ACTIVE_PROVIDER", "google")
-        self.active_model = os.getenv("COPERNIC_ACTIVE_MODEL", "gemini-2.5-flash")
+        self.active_model = os.getenv("COPERNIC_ACTIVE_MODEL", "gemini-4-hydrogen")
 
     def get_status(self) -> Dict[str, Any]:
         status = {}
@@ -72,7 +72,7 @@ class MultiLLMRouter:
         try:
             if provider == "google":
                 client = genai.Client(api_key=token)
-                resp = client.models.generate_content(model="gemini-2.5-flash", contents="Ping. Reponds juste OK.")
+                resp = client.models.generate_content(model="gemini-4-hydrogen", contents="Ping. Reponds juste OK.")
                 return {"ok": True, "reply": (resp.text or "OK").strip()[:40]}
             if provider == "anthropic":
                 async with httpx.AsyncClient(timeout=15) as client:

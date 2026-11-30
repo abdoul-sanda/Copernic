@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildPersonalizedSystemPrompt,
   computeOrbDynamics,
   detectWakeWord,
+  extractMemorySummary,
   parseAgentFile,
   routePromptToAgent,
 } from './copernicEngine';
@@ -78,4 +80,26 @@ test('computeOrbDynamics increases wave speed when thinking or speaking', () => 
   const speaking = computeOrbDynamics('speaking', 0.8);
   assert.ok(thinking.waveSpeed > idle.waveSpeed);
   assert.ok(speaking.waveAmplitude > idle.waveAmplitude);
+});
+
+test('buildPersonalizedSystemPrompt injects userTitle, language, memories, skills, and MCPs', () => {
+  const mem = extractMemorySummary(
+    'chatgpt.json',
+    JSON.stringify([{ role: 'user', content: 'Je développe sous Windows avec Python et TypeScript.' }]),
+  );
+  assert.equal(mem.sourceName, 'chatgpt.json');
+  assert.ok(mem.summary.includes('Python'));
+
+  const prompt = buildPersonalizedSystemPrompt(
+    'Base system.',
+    { userTitle: 'Commandant', language: 'en-US' },
+    [mem],
+    [{ id: 's1', name: 'Audit Secu', description: 'Sec', trigger: 'secu', instructions: 'Verifier permissions.', enabled: true }],
+    [{ id: 'm1', name: 'GitHub MCP', transport: 'stdio', endpoint: 'npx @modelcontextprotocol/server-github', enabled: true }],
+  );
+  assert.ok(prompt.includes('Commandant'));
+  assert.ok(prompt.includes('anglais'));
+  assert.ok(prompt.includes('Python'));
+  assert.ok(prompt.includes('Audit Secu'));
+  assert.ok(prompt.includes('GitHub MCP'));
 });

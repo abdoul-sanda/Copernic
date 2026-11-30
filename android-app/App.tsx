@@ -23,6 +23,7 @@ export default function App() {
   const [transport, setTransport] = useState<'wifi' | 'bluetooth'>('wifi');
   const [connected, setConnected] = useState(false);
   const [callActive, setCallActive] = useState(false);
+  const [incomingPcCall, setIncomingPcCall] = useState(false);
   const [recordingScreen, setRecordingScreen] = useState(false);
   const [activeTab, setActiveTab] = useState<Tab>('orb');
   const [prompt, setPrompt] = useState('');
@@ -38,6 +39,10 @@ export default function App() {
     btRef.current = new BluetoothBridge((msg) => {
       if (msg.type === 'telemetry') setTelemetry(msg.payload);
       if (msg.type === 'ack') setReply(`Bluetooth -> Agent ${msg.agent} execute.`);
+      if (msg.type === 'call_ring') {
+        setIncomingPcCall(true);
+        setReply('Appel entrant de Copernic PC via Bluetooth RFCOMM.');
+      }
     });
     return () => {
       wsRef.current?.close();
@@ -65,6 +70,10 @@ export default function App() {
       try {
         const data = JSON.parse(e.data);
         if (data.type === 'telemetry') setTelemetry(data.payload);
+        if (data.type === 'call_ring') {
+          setIncomingPcCall(true);
+          setReply('Appel entrant de Copernic PC via Wi-Fi WebRTC.');
+        }
       } catch {}
     };
     wsRef.current = ws;
@@ -183,6 +192,34 @@ export default function App() {
               })}
             </Svg>
             <Text style={styles.reply}>{reply}</Text>
+            {incomingPcCall && !callActive && (
+              <View style={styles.card}>
+                <Text style={styles.cardTitle}>Appel entrant depuis Copernic PC</Text>
+                <View style={styles.row}>
+                  <TouchableOpacity
+                    style={styles.btnPrimary}
+                    onPress={() => {
+                      setIncomingPcCall(false);
+                      setCallActive(true);
+                      wsRef.current?.send(JSON.stringify({ type: 'call_state', active: true }));
+                      setReply('Appel PC accepté.');
+                    }}
+                  >
+                    <Text style={styles.btnPrimaryText}>Répondre</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.btnOutline}
+                    onPress={() => {
+                      setIncomingPcCall(false);
+                      wsRef.current?.send(JSON.stringify({ type: 'call_state', active: false }));
+                      setReply('Appel PC refusé.');
+                    }}
+                  >
+                    <Text style={styles.btnOutlineText}>Refuser</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            )}
             <View style={styles.row}>
               <TouchableOpacity style={styles.btnPrimary} onPress={toggleCall}>
                 <Text style={styles.btnPrimaryText}>{callActive ? 'Raccrocher' : 'Appeler Copernic'}</Text>

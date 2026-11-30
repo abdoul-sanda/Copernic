@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronUp, Send, Terminal } from 'lucide-react';
+import { Bot, ChevronDown, ChevronUp, Lock, Send, Terminal } from 'lucide-react';
 
 export interface TranscriptEntry {
   id: string;
@@ -17,6 +17,8 @@ interface TranscriptDrawerProps {
   onToggleOpen: () => void;
   onSendPrompt: (prompt: string) => void;
   isBusy: boolean;
+  activeAgentName: string;
+  isAgentLocked: boolean;
 }
 
 export const TranscriptDrawer: React.FC<TranscriptDrawerProps> = ({
@@ -25,6 +27,8 @@ export const TranscriptDrawer: React.FC<TranscriptDrawerProps> = ({
   onToggleOpen,
   onSendPrompt,
   isBusy,
+  activeAgentName,
+  isAgentLocked,
 }) => {
   const [input, setInput] = useState('');
 
@@ -39,30 +43,35 @@ export const TranscriptDrawer: React.FC<TranscriptDrawerProps> = ({
   return (
     <section
       aria-label="Console et transcription Copernic"
-      className="pointer-events-auto fixed bottom-20 left-1/2 z-20 w-[min(560px,90vw)] -translate-x-1/2"
+      className="relative pointer-events-auto w-full lg:max-w-[520px] flex-1"
     >
-      <div className="rounded-xl border border-white/15 bg-[#07090e]/95 shadow-2xl">
-        <div className="flex items-center justify-between px-3.5 py-2 border-b border-white/10">
-          <button
-            type="button"
-            onClick={onToggleOpen}
-            aria-expanded={isOpen}
-            className="inline-flex items-center gap-2 text-xs font-medium text-slate-300 hover:text-white"
-          >
-            <Terminal className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-            <span>Transcription & Logs ({entries.length})</span>
-            {isOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
-          </button>
-          <span className="font-mono text-[11px] text-slate-500">
-            Astuce : /opencode &lt;tâche&gt;
-          </span>
-        </div>
-
-        {isOpen && (
-          <div className="max-h-56 overflow-y-auto px-4 py-3 space-y-3 text-xs">
+      {/* Upward expandable log drawer — never overlaps bottom-left or bottom-right controls */}
+      {isOpen && (
+        <div className="absolute bottom-full left-0 right-0 mb-3 rounded-xl border border-white/15 bg-[#07090e]/95 shadow-2xl">
+          <div className="flex items-center justify-between border-b border-white/10 px-4 py-2.5 text-xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="inline-flex items-center gap-2 font-medium text-slate-200 whitespace-nowrap">
+                <Terminal className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                Transcription ({entries.length})
+              </span>
+              <span className="text-slate-600">·</span>
+              <span className="inline-flex items-center gap-1 text-cyan-300 truncate">
+                {isAgentLocked ? <Lock className="h-3 w-3 shrink-0" /> : <Bot className="h-3 w-3 shrink-0" />}
+                <span className="truncate">{activeAgentName}</span>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleOpen}
+              className="text-slate-400 hover:text-white transition-colors shrink-0 ml-2"
+            >
+              Réduire
+            </button>
+          </div>
+          <div className="max-h-60 overflow-y-auto px-4 py-3 space-y-3 text-xs">
             {entries.length === 0 ? (
               <p className="text-slate-500">
-                Aucun échange enregistré. Parlez au micro ou saisissez une commande système ci-dessous.
+                Aucun échange enregistré. Parlez au micro ou saisissez une commande ci-dessous (ex: /opencode).
               </p>
             ) : (
               entries.map((entry) => (
@@ -74,7 +83,7 @@ export const TranscriptDrawer: React.FC<TranscriptDrawerProps> = ({
                     {entry.agent && (
                       <>
                         <span>·</span>
-                        <span className="text-sky-300">{entry.agent}</span>
+                        <span className="text-cyan-300">{entry.agent}</span>
                       </>
                     )}
                     {entry.provider && (
@@ -87,7 +96,7 @@ export const TranscriptDrawer: React.FC<TranscriptDrawerProps> = ({
                   </div>
                   <p className="text-slate-200 leading-relaxed whitespace-pre-wrap">{entry.text}</p>
                   {entry.cliLogs && entry.cliLogs.length > 0 && (
-                    <pre className="mt-1 rounded-md border border-white/10 bg-black p-2 font-mono text-[11px] text-sky-200 overflow-x-auto">
+                    <pre className="mt-1 rounded-md border border-white/10 bg-black p-2 font-mono text-[11px] text-cyan-200 overflow-x-auto">
                       {entry.cliLogs.join('\n')}
                     </pre>
                   )}
@@ -95,31 +104,55 @@ export const TranscriptDrawer: React.FC<TranscriptDrawerProps> = ({
               ))
             )}
           </div>
-        )}
+        </div>
+      )}
 
-        <form onSubmit={submit} className="flex items-center gap-2 p-2">
-          <label htmlFor="copernic-command-input" className="sr-only">
-            Commande ou message pour Copernic
-          </label>
-          <input
-            id="copernic-command-input"
-            type="text"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Demander à Copernic (ex: Lance un diagnostic CPU, /opencode refactor)..."
-            className="flex-1 rounded-lg bg-black/80 border border-white/10 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={isBusy || !input.trim()}
-            aria-label="Envoyer la commande"
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-white px-3.5 text-xs font-semibold text-black hover:bg-slate-200 disabled:opacity-40 transition-colors"
-          >
-            <Send className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{isBusy ? '...' : 'Envoyer'}</span>
-          </button>
-        </form>
-      </div>
+      {/* Sleek single-row command bar with active session agent indicator */}
+      <form
+        onSubmit={submit}
+        className="flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-[#090c12]/95 px-2"
+      >
+        <button
+          type="button"
+          onClick={onToggleOpen}
+          aria-expanded={isOpen}
+          aria-label="Afficher ou masquer les logs"
+          className="inline-flex h-7 items-center gap-1 rounded px-2 text-[11px] font-medium text-slate-300 hover:bg-white/10 hover:text-white whitespace-nowrap shrink-0"
+        >
+          <Terminal className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+          <span className="tabular-nums">{entries.length}</span>
+          {isOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronUp className="h-3 w-3" />}
+        </button>
+
+        <span
+          title={isAgentLocked ? `Agent verrouillé : ${activeAgentName}` : `Agent actif : ${activeAgentName}`}
+          className="hidden sm:inline-flex h-7 items-center gap-1 border-l border-white/10 pl-2 pr-1 text-[11px] text-cyan-300 whitespace-nowrap shrink-0 max-w-[140px]"
+        >
+          {isAgentLocked ? <Lock className="h-3 w-3 shrink-0" /> : <Bot className="h-3 w-3 shrink-0" />}
+          <span className="truncate">{activeAgentName}</span>
+        </span>
+
+        <label htmlFor="copernic-command-input" className="sr-only">
+          Commande ou message pour Copernic
+        </label>
+        <input
+          id="copernic-command-input"
+          type="text"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          placeholder="Parler ou saisir (/opencode, diagnostic...)"
+          className="min-w-0 flex-1 bg-transparent px-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+        />
+        <button
+          type="submit"
+          disabled={isBusy || !input.trim()}
+          aria-label="Envoyer la commande"
+          className="inline-flex h-7 items-center gap-1 rounded-md bg-white px-2.5 text-[11px] font-semibold text-black hover:bg-slate-200 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+        >
+          <Send className="h-3 w-3" aria-hidden="true" />
+          <span>{isBusy ? '...' : 'Envoyer'}</span>
+        </button>
+      </form>
     </section>
   );
 };

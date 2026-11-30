@@ -15,48 +15,64 @@ const VERTEX_SHADER = /* glsl */ `
   uniform float uPointSize;
   uniform float uExpansion;
   uniform float uPixelRatio;
+  uniform vec3 uMouseDir;
+  uniform float uMouseEnergy;
 
-  attribute float aPoleFactor;
-  attribute float aSeed;
-
-  varying float vWave;
-  varying float vPole;
+  varying float vFresnel;
+  varying float vRibbon;
   varying float vDepth;
+  varying float vMouseGlow;
 
-  // Smooth trigonometric 3D harmonic field matching organic spherical lattice ripples
-  float waveField(vec3 p, float t) {
-    float w1 = sin(p.x * 2.9 + t * 1.15) * cos(p.y * 2.6 - t * 0.95);
-    float w2 = sin(p.z * 3.4 - t * 1.35) * sin(p.x * 2.1 + p.y * 1.8 + t * 0.7);
-    float w3 = cos(length(p.xy) * 4.2 - t * 1.6) * 0.45;
-    return (w1 + w2 * 0.7 + w3) * 0.5;
+  vec3 tangentA(vec3 n) {
+    vec3 up = abs(n.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    return normalize(cross(up, n));
   }
 
   void main() {
     vec3 dir = normalize(position);
     float t = uTime * uWaveSpeed;
 
-    float w = waveField(dir, t);
-    // Reduce displacement slightly right at extreme poles to preserve crisp vortex convergence
-    float poleDamp = mix(0.45, 1.0, 1.0 - aPoleFactor * 0.55);
-    float radialOffset = w * uWaveAmp * poleDamp;
+    // Multi-harmonic tangential + subtle radial wave field (creates silky folded rim ribbons)
+    float w1 = sin(dir.x * 3.2 + dir.y * 2.1 + t * 0.95);
+    float w2 = cos(dir.y * 3.7 - dir.z * 2.8 - t * 1.15);
+    float w3 = sin(dir.z * 4.4 + dir.x * 2.6 + t * 0.72);
+    float fold = (w1 * w2 + w3 * 0.55) * 0.65;
 
-    vec3 displaced = dir * (uExpansion + radialOffset);
+    vec3 t1 = tangentA(dir);
+    vec3 t2 = cross(dir, t1);
 
-    // Subtle tangential swirl along latitude
-    float swirl = w * 0.08 * uWaveAmp;
-    displaced.x += -dir.z * swirl;
-    displaced.z += dir.x * swirl;
+    // Tangential bunching creates dense luminous silk ribbons along folds & edges
+    float tangShift = uWaveAmp * 0.85;
+    vec3 warped = dir + t1 * (fold * tangShift) + t2 * ((w2 - w1) * tangShift * 0.55);
 
-    vec4 mvPosition = modelViewMatrix * vec4(displaced, 1.0);
+    // Mouse proximity magnetic ripple around & across the orb
+    float mAlign = max(0.0, dot(normalize(warped), normalize(uMouseDir)));
+    float mInfluence = pow(mAlign, 3.2) * uMouseEnergy;
+    float mWave = sin(mAlign * 12.0 - uTime * 5.0) * 0.065 * uMouseEnergy;
+
+    vec3 mouseTangent = normalize(cross(uMouseDir, dir) + vec3(0.0001));
+    warped += mouseTangent * (mInfluence * 0.22);
+    warped = normalize(warped);
+
+    float radial = uExpansion + fold * (uWaveAmp * 0.28) + mInfluence * 0.14 + mWave;
+    vec3 finalPos = warped * radial;
+
+    vec4 mvPosition = modelViewMatrix * vec4(finalPos, 1.0);
     gl_Position = projectionMatrix * mvPosition;
 
-    float dist = max(1.2, -mvPosition.z);
-    float crest = clamp(w * 0.55 + 0.5, 0.0, 1.0);
-    gl_PointSize = clamp((uPointSize * (0.95 + crest * 0.85) * uPixelRatio) * (4.8 / dist), 1.8, 12.5);
+    vec3 viewNormal = normalize(normalMatrix * warped);
+    // Grazing silhouette Fresnel: dark open center, bright silk ribbons on perimeter & folds
+    float fresnel = pow(clamp(1.0 - abs(viewNormal.z), 0.0, 1.0), 1.85);
+    float ribbon = clamp(abs(w1 * w2) * 0.85 + fresnel * 0.45, 0.0, 1.0);
 
-    vWave = crest;
-    vPole = aPoleFactor;
-    vDepth = clamp((-mvPosition.z - 2.4) / 2.8, 0.0, 1.0);
+    float dist = max(1.5, -mvPosition.z);
+    float sizeFactor = mix(0.68, 1.38, fresnel) * (1.0 + mInfluence * 0.55);
+    gl_PointSize = clamp((uPointSize * sizeFactor * uPixelRatio) * (4.8 / dist), 1.35, 9.5);
+
+    vFresnel = fresnel;
+    vRibbon = ribbon;
+    vDepth = clamp((-mvPosition.z - 3.2) / 3.2, 0.0, 1.0);
+    vMouseGlow = mInfluence;
   }
 `;
 
@@ -64,35 +80,37 @@ const FRAGMENT_SHADER = /* glsl */ `
   uniform float uModeSpectral;
   uniform float uCallActive;
 
-  varying float vWave;
-  varying float vPole;
+  varying float vFresnel;
+  varying float vRibbon;
   varying float vDepth;
+  varying float vMouseGlow;
 
   void main() {
     vec2 cxy = 2.0 * gl_PointCoord - 1.0;
     float r2 = dot(cxy, cxy);
     if (r2 > 1.0) discard;
 
-    float alpha = pow(1.0 - r2, 1.1);
-    float depthFade = mix(1.0, 0.28, vDepth);
+    float softDisc = pow(1.0 - r2, 1.3);
+    float depthFade = mix(1.0, 0.22, vDepth);
 
-    // Spectral palette matching reference: rich violet base, electric sky-blue mid, luminous white crests
-    vec3 deepViolet = vec3(0.62, 0.36, 1.0);
-    vec3 iceBlue = vec3(0.30, 0.78, 1.0);
-    vec3 pureWhite = vec3(0.98, 0.99, 1.0);
+    // Reference palette (GIF): deep cobalt interior streaks -> electric cyan/ice rim ribbons
+    vec3 deepCobalt = vec3(0.07, 0.26, 0.68);
+    vec3 electricCyan = vec3(0.12, 0.82, 0.98);
+    vec3 iceCore = vec3(0.76, 0.97, 1.0);
 
-    vec3 spectralColor = mix(deepViolet, iceBlue, smoothstep(0.15, 0.65, vWave));
-    spectralColor = mix(spectralColor, pureWhite, smoothstep(0.66, 0.96, vWave) * 0.8);
+    vec3 spectral = mix(deepCobalt, electricCyan, smoothstep(0.18, 0.78, vFresnel));
+    spectral = mix(spectral, iceCore, smoothstep(0.76, 1.0, vFresnel) * 0.85 + vMouseGlow * 0.4);
 
-    vec3 monoColor = mix(vec3(0.72, 0.78, 0.85), pureWhite, smoothstep(0.2, 0.88, vWave));
-    vec3 finalColor = mix(monoColor, spectralColor, uModeSpectral);
+    vec3 mono = mix(vec3(0.45, 0.52, 0.62), vec3(0.98, 0.99, 1.0), smoothstep(0.15, 0.85, vFresnel));
+    vec3 color = mix(mono, spectral, uModeSpectral);
 
     if (uCallActive > 0.5) {
-      finalColor = mix(finalColor, vec3(0.45, 0.95, 1.0), 0.38);
+      color = mix(color, vec3(0.45, 0.98, 1.0), 0.35);
     }
 
-    float poleBoost = mix(0.95, 1.25, vPole);
-    gl_FragColor = vec4(finalColor * poleBoost * 1.15, alpha * depthFade * 0.96);
+    // Center stays cleanly sparse & subtle; grazing rim & folds glow brightly
+    float visibility = mix(0.14, 0.98, pow(vFresnel, 1.15)) + vRibbon * 0.14 + vMouseGlow * 0.35;
+    gl_FragColor = vec4(color, softDisc * depthFade * clamp(visibility, 0.08, 1.0));
   }
 `;
 
@@ -129,8 +147,8 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x000000);
 
-    const camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 100);
-    camera.position.set(0, 0, 4.65);
+    const camera = new THREE.PerspectiveCamera(36, width / height, 0.1, 100);
+    camera.position.set(0, 0, 5.1);
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
@@ -146,13 +164,11 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
     renderer.domElement.style.height = '100%';
     container.appendChild(renderer.domElement);
 
-    // Spherical UV-lattice particle cloud: dense at poles, open & structured at equator
-    const latSteps = 84;
-    const lonSteps = 132;
+    // High-density spherical grid producing interior vertical micro-streaks & silky outer ribbons
+    const latSteps = 104;
+    const lonSteps = 176;
     const count = latSteps * lonSteps;
     const positions = new Float32Array(count * 3);
-    const poleFactors = new Float32Array(count);
-    const seeds = new Float32Array(count);
 
     let idx = 0;
     for (let i = 0; i < latSteps; i++) {
@@ -160,39 +176,32 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
       const phi = v * Math.PI;
       const sinPhi = Math.sin(phi);
       const cosPhi = Math.cos(phi);
-      const pole = Math.abs(cosPhi);
 
       for (let j = 0; j < lonSteps; j++) {
         const u = j / lonSteps;
         const theta = u * Math.PI * 2;
-        const x = sinPhi * Math.cos(theta);
-        const y = cosPhi;
-        const z = sinPhi * Math.sin(theta);
-
-        positions[idx * 3] = x;
-        positions[idx * 3 + 1] = y;
-        positions[idx * 3 + 2] = z;
-        poleFactors[idx] = pole;
-        seeds[idx] = (i * 13 + j * 7) % 100;
+        positions[idx * 3] = sinPhi * Math.cos(theta);
+        positions[idx * 3 + 1] = cosPhi;
+        positions[idx * 3 + 2] = sinPhi * Math.sin(theta);
         idx++;
       }
     }
 
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geometry.setAttribute('aPoleFactor', new THREE.BufferAttribute(poleFactors, 1));
-    geometry.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
 
     const material = new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: 0 },
-        uWaveAmp: { value: 0.16 },
-        uWaveSpeed: { value: 0.85 },
+        uWaveAmp: { value: 0.2 },
+        uWaveSpeed: { value: 0.9 },
         uPointSize: { value: 2.35 },
         uExpansion: { value: 1.0 },
         uPixelRatio: { value: pixelRatio },
         uModeSpectral: { value: paletteMode === 'spectral' ? 1.0 : 0.0 },
         uCallActive: { value: 0.0 },
+        uMouseDir: { value: new THREE.Vector3(0, 0, 1) },
+        uMouseEnergy: { value: 0.0 },
       },
       vertexShader: VERTEX_SHADER,
       fragmentShader: FRAGMENT_SHADER,
@@ -202,30 +211,50 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
     });
 
     const particleSphere = new THREE.Points(geometry, material);
-    particleSphere.position.y = 0.14;
     scene.add(particleSphere);
 
-    // Subtle call-active orbital ring (hidden unless call state is active)
-    const ringGeo = new THREE.RingGeometry(1.42, 1.435, 96);
+    const ringGeo = new THREE.RingGeometry(1.24, 1.255, 96);
     const ringMat = new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
+      color: 0x22d3ee,
       transparent: true,
       opacity: 0,
       side: THREE.DoubleSide,
     });
     const callRing = new THREE.Mesh(ringGeo, ringMat);
-    callRing.position.y = 0.14;
     callRing.rotation.x = Math.PI * 0.38;
     scene.add(callRing);
 
-    let pointerX = 0;
-    let pointerY = 0;
+    // Pre-allocated scratch vectors for zero-GC mouse proximity physics
+    const targetMouseDir = new THREE.Vector3(0, 0, 1);
+    const currentMouseDir = new THREE.Vector3(0, 0, 1);
+    let targetMouseEnergy = 0;
+    let currentMouseEnergy = 0;
+    let pointerNdcX = 0;
+    let pointerNdcY = 0;
+
     const onPointerMove = (e: PointerEvent) => {
       const rect = container.getBoundingClientRect();
-      pointerX = ((e.clientX - rect.left) / rect.width - 0.5) * 0.35;
-      pointerY = ((e.clientY - rect.top) / rect.height - 0.5) * 0.35;
+      const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
+      pointerNdcX = nx;
+      pointerNdcY = ny;
+
+      const aspect = rect.width / Math.max(1, rect.height);
+      const sx = nx * aspect;
+      const sy = ny;
+      const dist = Math.hypot(sx, sy);
+
+      // Strong magnetic field when cursor approaches within & around the orb
+      targetMouseEnergy = THREE.MathUtils.clamp(1.25 - dist * 0.85, 0.08, 1.0);
+      targetMouseDir.set(sx, sy, 0.72).normalize();
     };
+
+    const onPointerLeave = () => {
+      targetMouseEnergy = 0;
+    };
+
     window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerleave', onPointerLeave, { passive: true });
 
     const onResize = () => {
       if (!container) return;
@@ -241,8 +270,8 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
     let disposed = false;
     let lastTime = performance.now();
     let simTime = 0;
-    let curWaveAmp = 0.16;
-    let curWaveSpeed = 0.85;
+    let curWaveAmp = 0.2;
+    let curWaveSpeed = 0.9;
     let curPointSize = 2.35;
     let curExpansion = 1.0;
 
@@ -275,12 +304,21 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
 
       const { orbState: st, audioLevel: lvl, paletteMode: pal } = stateRef.current;
       const dyn = computeOrbDynamics(st, lvl);
-      const damp = 1 - Math.exp(-6.0 * dt);
+      const damp = 1 - Math.exp(-6.5 * dt);
 
-      curWaveAmp = THREE.MathUtils.lerp(curWaveAmp, dyn.waveAmplitude * 1.35, damp);
+      curWaveAmp = THREE.MathUtils.lerp(curWaveAmp, dyn.waveAmplitude * 1.3, damp);
       curWaveSpeed = THREE.MathUtils.lerp(curWaveSpeed, dyn.waveSpeed, damp);
-      curPointSize = THREE.MathUtils.lerp(curPointSize, 3.1 * dyn.pointSizeScale, damp);
+      curPointSize = THREE.MathUtils.lerp(curPointSize, 2.35 * dyn.pointSizeScale, damp);
       curExpansion = THREE.MathUtils.lerp(curExpansion, dyn.expansion, damp);
+
+      currentMouseEnergy = THREE.MathUtils.lerp(currentMouseEnergy, targetMouseEnergy, damp);
+      currentMouseDir.lerp(targetMouseDir, damp).normalize();
+
+      // Gentle magnetic drift toward cursor when mouse approaches around the orb
+      const targetPosX = pointerNdcX * 0.14 * currentMouseEnergy;
+      const targetPosY = pointerNdcY * 0.11 * currentMouseEnergy + 0.06;
+      particleSphere.position.x = THREE.MathUtils.lerp(particleSphere.position.x, targetPosX, damp);
+      particleSphere.position.y = THREE.MathUtils.lerp(particleSphere.position.y, targetPosY, damp);
 
       simTime += dt;
       material.uniforms.uTime.value = simTime;
@@ -294,12 +332,23 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
         damp,
       );
       material.uniforms.uCallActive.value = st === 'call' ? 1.0 : 0.0;
+      material.uniforms.uMouseDir.value.copy(currentMouseDir);
+      material.uniforms.uMouseEnergy.value = currentMouseEnergy;
 
-      particleSphere.rotation.y += dt * dyn.rotationSpeed;
-      particleSphere.rotation.x = THREE.MathUtils.lerp(particleSphere.rotation.x, 0.22 + pointerY, damp);
-      particleSphere.rotation.z = THREE.MathUtils.lerp(particleSphere.rotation.z, -pointerX * 0.6, damp);
+      particleSphere.rotation.y += dt * (dyn.rotationSpeed + currentMouseEnergy * 0.25);
+      particleSphere.rotation.x = THREE.MathUtils.lerp(
+        particleSphere.rotation.x,
+        0.18 - pointerNdcY * 0.28 * currentMouseEnergy,
+        damp,
+      );
+      particleSphere.rotation.z = THREE.MathUtils.lerp(
+        particleSphere.rotation.z,
+        -pointerNdcX * 0.22 * currentMouseEnergy,
+        damp,
+      );
 
       ringMat.opacity = THREE.MathUtils.lerp(ringMat.opacity, st === 'call' ? 0.45 : 0.0, damp);
+      callRing.position.copy(particleSphere.position);
       callRing.rotation.z += dt * 0.6;
 
       renderer.render(scene, camera);
@@ -329,6 +378,7 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerleave', onPointerLeave);
       window.removeEventListener('resize', onResize);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
