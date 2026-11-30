@@ -4,10 +4,6 @@ import {
   Bot,
   BrainCircuit,
   Camera,
-  Check,
-  Code2,
-  Copy,
-  FolderGit2,
   KeyRound,
   Lock,
   Mic,
@@ -50,7 +46,6 @@ import {
   ProviderId,
 } from '../utils/copernicEngine';
 import { CallSessionState, TelemetryData } from './HudWidgets';
-import { DesignSystemAndUml } from './DesignSystemAndUml';
 
 export type ControlCenterTab =
   | 'general'
@@ -58,16 +53,7 @@ export type ControlCenterTab =
   | 'extensions'
   | 'memory'
   | 'agents'
-  | 'android'
-  | 'design'
-  | 'repo';
-
-interface MonorepoFile {
-  path: string;
-  category: string;
-  size: number;
-  content: string;
-}
+  | 'android';
 
 export interface CopernicExtensionsState {
   mcpServers: McpServerConfig[];
@@ -170,9 +156,6 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   const [opencodeTask, setOpencodeTask] = useState('');
   const [recordingScreen, setRecordingScreen] = useState(false);
   const [mobileViewMode, setMobileViewMode] = useState<'call' | 'telemetry' | 'webcam' | 'screen'>('call');
-  const [repoFiles, setRepoFiles] = useState<MonorepoFile[]>([]);
-  const [selectedRepoFile, setSelectedRepoFile] = useState<MonorepoFile | null>(null);
-  const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const [importFeedback, setImportFeedback] = useState<string>('');
   const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [voiceImportBusy, setVoiceImportBusy] = useState(false);
@@ -220,18 +203,6 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
       return () => window.speechSynthesis.removeEventListener('voiceschanged', loadVoices);
     }
   }, [isOpen]);
-
-  useEffect(() => {
-    if (!isOpen || activeTab !== 'repo' || repoFiles.length > 0) return;
-    fetch('/api/monorepo/files')
-      .then((r) => safeJson<{ files?: MonorepoFile[] }>(r))
-      .then((data) => {
-        const list = data.files || [];
-        setRepoFiles(list);
-        if (list.length > 0) setSelectedRepoFile(list[0]);
-      })
-      .catch(() => {});
-  }, [isOpen, activeTab, repoFiles.length]);
 
   if (!isOpen) return null;
 
@@ -375,13 +346,6 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
     }
   };
 
-  const copyRepoFile = async () => {
-    if (!selectedRepoFile) return;
-    await navigator.clipboard.writeText(selectedRepoFile.content);
-    setCopiedPath(selectedRepoFile.path);
-    window.setTimeout(() => setCopiedPath(null), 1600);
-  };
-
   const tabs: Array<{ id: ControlCenterTab; label: string; icon: React.ReactNode }> = [
     { id: 'general', label: 'Personnalisation & Voix', icon: <Sliders className="h-3.5 w-3.5" /> },
     { id: 'providers', label: 'API & Modèles', icon: <KeyRound className="h-3.5 w-3.5" /> },
@@ -389,8 +353,6 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
     { id: 'memory', label: 'Mémoire & Discussions IA', icon: <BrainCircuit className="h-3.5 w-3.5" /> },
     { id: 'agents', label: 'Agents (.md / .json)', icon: <Bot className="h-3.5 w-3.5" /> },
     { id: 'android', label: 'Téléphone & QR', icon: <Smartphone className="h-3.5 w-3.5" /> },
-    { id: 'design', label: 'Design System & UML', icon: <Code2 className="h-3.5 w-3.5" /> },
-    { id: 'repo', label: 'Dépôt copernic-ai', icon: <FolderGit2 className="h-3.5 w-3.5" /> },
   ];
 
   return (
@@ -1693,59 +1655,6 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                     </button>
                   </div>
                 </div>
-              </div>
-            </div>
-          )}
-
-          {/* TAB 7: DESIGN SYSTEM & UML */}
-          {activeTab === 'design' && <DesignSystemAndUml />}
-
-          {/* TAB 8: REPOSITORY EXPLORER */}
-          {activeTab === 'repo' && (
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 h-[62vh]">
-              <div className="lg:col-span-4 rounded-xl border border-white/10 bg-black p-3 overflow-y-auto space-y-1">
-                <div className="px-2 pb-2 text-xs font-semibold text-slate-300 border-b border-white/10">
-                  Arborescence copernic-ai ({repoFiles.length} fichiers)
-                </div>
-                {repoFiles.map((file) => (
-                  <button
-                    key={file.path}
-                    type="button"
-                    onClick={() => setSelectedRepoFile(file)}
-                    className={`w-full text-left rounded-md px-2.5 py-1.5 font-mono text-[11px] truncate transition-colors ${
-                      selectedRepoFile?.path === file.path
-                        ? 'bg-white text-black font-semibold'
-                        : 'text-slate-300 hover:bg-white/10'
-                    }`}
-                  >
-                    {file.path}
-                  </button>
-                ))}
-              </div>
-
-              <div className="lg:col-span-8 flex flex-col rounded-xl border border-white/10 bg-black overflow-hidden">
-                <div className="flex items-center justify-between border-b border-white/10 px-4 py-2.5">
-                  <span className="font-mono text-xs text-cyan-300">
-                    {selectedRepoFile?.path || 'Sélectionnez un fichier'}
-                  </span>
-                  {selectedRepoFile && (
-                    <button
-                      type="button"
-                      onClick={copyRepoFile}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-white/15 px-2.5 py-1 text-xs text-slate-200 hover:bg-white/10"
-                    >
-                      {copiedPath === selectedRepoFile.path ? (
-                        <Check className="h-3.5 w-3.5 text-cyan-400" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      <span>{copiedPath === selectedRepoFile.path ? 'Copié' : 'Copier'}</span>
-                    </button>
-                  )}
-                </div>
-                <pre className="flex-1 overflow-auto p-4 font-mono text-[11px] text-slate-200 leading-relaxed">
-                  {selectedRepoFile?.content || 'Chargement du dépôt...'}
-                </pre>
               </div>
             </div>
           )}

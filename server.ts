@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
@@ -7,12 +7,12 @@ import crypto from 'crypto';
 import express from 'express';
 import QRCode from 'qrcode';
 import { GoogleGenAI } from '@google/genai';
-import { createServer as createViteServer } from 'vite';
 import {
   buildPersonalizedSystemPrompt,
   evaluateTelemetryAlerts,
   extractMemorySummary,
   MULTI_API_PROVIDERS,
+  normalizeTextForSpeech,
   parseAgentFile,
   routePromptToAgent,
   type CopernicPlugin,
@@ -26,9 +26,15 @@ import {
   type ProviderId,
 } from './src/utils/copernicEngine';
 
-const ROOT_DIR = process.cwd();
-const AGENTS_DIR = path.join(ROOT_DIR, 'agents');
-const DATA_DIR = path.join(ROOT_DIR, 'backend', 'data');
+dotenv.config();
+if (process.env.COPERNIC_ENV_FILE && fs.existsSync(process.env.COPERNIC_ENV_FILE)) {
+  dotenv.config({ path: process.env.COPERNIC_ENV_FILE, override: false });
+}
+
+const ROOT_DIR = process.env.COPERNIC_ROOT_DIR || process.cwd();
+const AGENTS_DIR = process.env.COPERNIC_AGENTS_DIR || path.join(ROOT_DIR, 'agents');
+const DATA_DIR = process.env.COPERNIC_DATA_DIR || path.join(ROOT_DIR, 'backend', 'data');
+const DIST_DIR = process.env.COPERNIC_DIST_DIR || path.join(ROOT_DIR, 'dist');
 const EXTENSIONS_FILE = path.join(DATA_DIR, 'extensions.json');
 const MEMORY_FILE = path.join(DATA_DIR, 'memory_profiles.json');
 const VOICES_DIR = path.join(DATA_DIR, 'voices');
@@ -704,9 +710,18 @@ async function startServer() {
       (allowedVoices.includes(prebuiltVoice) ? prebuiltVoice : 'Charon');
 
     const targetLang = typeof lang === 'string' && lang.trim() ? lang.trim() : 'fr-FR';
+    const spokenText = normalizeTextForSpeech(text, targetLang) || text;
+    const pronunciationGuidance = targetLang.toLowerCase().startsWith('en')
+      ? 'Pronounce technical acronyms, file extensions, and non-literal words naturally and clearly.'
+      : 'Speak natural French at a calm, unhurried pace, honoring phonetic spellings for technical terms and non-literal words.';
+
     const defaultMaleStyle = targetLang.toLowerCase().startsWith('en')
-      ? 'Calm, deep, composed, unhurried male voice with warm authority and a steady, measured pace.'
-      : 'Calm, deep, composed, unhurried male voice speaking natural French with warm authority, steady slow-medium pace, and authentic English pronunciation for technical terms like OpenCode, GitHub, Bluetooth, WebRTC, TypeScript, and API.';
+      ? `Calm, deep, composed, unhurried male voice with warm authority and a steady, measured pace. ${pronunciationGuidance}`
+      : `Calm, deep, composed, unhurried male voice speaking natural French with warm authority and steady slow-medium pace. ${pronunciationGuidance}`;
+
+    const finalStyle = voiceProfile?.stylePrompt
+      ? `${voiceProfile.stylePrompt}. ${pronunciationGuidance}`
+      : defaultMaleStyle;
 
     const geminiKey = getKeyForEnv('GEMINI_API_KEY');
     if (!geminiKey) {
@@ -721,8 +736,8 @@ async function startServer() {
             role: 'user',
             parts: [
               {
-                text,
-                speechMetadata: { style: voiceProfile?.stylePrompt || defaultMaleStyle },
+                text: spokenText,
+                speechMetadata: { style: finalStyle },
               },
             ],
           },
@@ -741,6 +756,54 @@ async function startServer() {
         return res.json({ ok: false, fallback: true, error: 'Aucun flux audio renvoyé' });
       }
       return res.json({ ok: true, audioBase64: base64Audio, mimeType: 'audio/wav', voiceUsed: selectedPrebuilt });
+    } catch (err) {
+      return res.json({ ok: false, fallback: true, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/stt', async (req, res) => {
+    const { base64Data, mimeType, lang } = req.body || {};
+    if (!base64Data || typeof base64Data !== 'string') {
+      return res.status(400).json({ ok: false, error: 'Audio base64 requis' });
+    }
+    const geminiKey = getKeyForEnv('GEMINI_API_KEY');
+    if (!geminiKey) {
+      return res.json({ ok: false, fallback: true, error: 'GEMINI_API_KEY manquante pour transcription vocale' });
+    }
+    const targetLang = typeof lang === 'string' && lang.trim() ? lang.trim() : 'fr-FR';
+    const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+
+    const transcribeWithModel = async (modelId: string) => {
+      const ai = new GoogleGenAI({ apiKey: geminiKey });
+      const resp = await ai.models.generateContent({
+        model: modelId,
+        contents: {
+          parts: [
+            { inlineData: { mimeType: cleanMime, data: base64Data } },
+            {
+              text: `Transcris fidèlement et mot pour mot ce que dit l'utilisateur dans cet audio (langue principale attendue : ${targetLang}). Réponds uniquement par la transcription exacte sans guillemets, sans timestamps (jamais 00:00), ni commentaire. Si l'audio ne contient que du silence ou du bruit sans parole intelligible, réponds exactement : __SILENCE__`,
+            },
+          ],
+        },
+      });
+      return (resp.text || '').trim();
+    };
+
+    try {
+      let text = '';
+      try {
+        text = await transcribeWithModel('gemini-3.1-flash-lite');
+      } catch {
+        text = await transcribeWithModel('gemini-4-hydrogen');
+      }
+      const isNonSpeech =
+        !text ||
+        text.includes('__SILENCE__') ||
+        /^(\d{1,2}:\d{2}(:\d{2})?(\.\d+)?|\[[^\]]*\]|\([^)]*\)|silence|inaudible|\.+)$/i.test(text);
+      if (isNonSpeech) {
+        return res.json({ ok: true, text: '' });
+      }
+      return res.json({ ok: true, text });
     } catch (err) {
       return res.json({ ok: false, fallback: true, error: (err as Error).message });
     }
@@ -1014,21 +1077,23 @@ a{display:inline-block;margin-top:16px;padding:12px 20px;background:#fff;color:#
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.join(ROOT_DIR, 'dist')));
+    app.use(express.static(DIST_DIR));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(ROOT_DIR, 'dist', 'index.html'));
+      res.sendFile(path.join(DIST_DIR, 'index.html'));
     });
   }
 
   const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`Copernic AI server listening on http://0.0.0.0:${port}`);
+  const host = process.env.COPERNIC_LISTEN_HOST || '0.0.0.0';
+  app.listen(port, host, () => {
+    console.log(`Copernic AI server listening on http://${host}:${port}`);
   });
 }
 

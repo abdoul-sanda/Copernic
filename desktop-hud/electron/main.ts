@@ -1,12 +1,143 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, systemPreferences } from 'electron';
+import { app, BrowserWindow, globalShortcut, ipcMain, session, systemPreferences } from 'electron';
+import { spawn, type ChildProcess } from 'child_process';
+import fs from 'fs';
+import net from 'net';
 import path from 'path';
 
 let mainWindow: BrowserWindow | null = null;
+let embeddedServerProcess: ChildProcess | null = null;
+let pythonBackendProcess: ChildProcess | null = null;
 
-function createHudWindow() {
+function findFreePort(preferred = 3456): Promise<number> {
+  return new Promise((resolve) => {
+    const tester = net.createServer();
+    tester.once('error', () => {
+      const fallback = net.createServer();
+      fallback.listen(0, '127.0.0.1', () => {
+        const addr = fallback.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 3457;
+        fallback.close(() => resolve(port));
+      });
+    });
+    tester.listen(preferred, '127.0.0.1', () => {
+      tester.close(() => resolve(preferred));
+    });
+  });
+}
+
+function seedWritableAgentsDir(targetDir: string) {
+  fs.mkdirSync(targetDir, { recursive: true });
+  const existing = fs.readdirSync(targetDir);
+  if (existing.length > 0) return;
+
+  const candidateSources = [
+    path.join(process.resourcesPath || '', 'agents'),
+    path.resolve(__dirname, '../../agents'),
+  ];
+  for (const src of candidateSources) {
+    if (src && fs.existsSync(src)) {
+      for (const file of fs.readdirSync(src)) {
+        if (file.endsWith('.md') || file.endsWith('.json')) {
+          fs.copyFileSync(path.join(src, file), path.join(targetDir, file));
+        }
+      }
+      break;
+    }
+  }
+}
+
+async function waitForServerReady(url: string, timeoutMs = 10000): Promise<void> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const res = await fetch(`${url}/api/telemetry`);
+      if (res.ok) return;
+    } catch {
+      // Server still booting
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
+function maybeStartLocalPythonBackend() {
+  const candidates = [
+    path.join(process.resourcesPath || '', 'backend'),
+    path.resolve(__dirname, '../../backend'),
+  ];
+  for (const backendDir of candidates) {
+    const pyExe = path.join(backendDir, '.venv', 'Scripts', 'python.exe');
+    const mainPy = path.join(backendDir, 'main.py');
+    if (fs.existsSync(pyExe) && fs.existsSync(mainPy)) {
+      pythonBackendProcess = spawn(pyExe, [mainPy], {
+        cwd: backendDir,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      break;
+    }
+  }
+}
+
+async function startEmbeddedCopernicServer(): Promise<string> {
+  const port = await findFreePort(3456);
+  const userData = app.getPath('userData');
+  const agentsDir = path.join(userData, 'agents');
+  const dataDir = path.join(userData, 'copernic-data');
+  seedWritableAgentsDir(agentsDir);
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const envCandidates = [
+    path.join(path.dirname(app.getPath('exe')), '.env'),
+    path.join(userData, '.env'),
+    path.resolve(__dirname, '../../.env'),
+  ];
+  const envFile = envCandidates.find((p) => fs.existsSync(p)) || '';
+
+  const serverScript = path.join(__dirname, 'server.cjs');
+  embeddedServerProcess = spawn(process.execPath, [serverScript], {
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      NODE_ENV: 'production',
+      PORT: String(port),
+      COPERNIC_LISTEN_HOST: '127.0.0.1',
+      COPERNIC_ROOT_DIR: path.resolve(__dirname, '..'),
+      COPERNIC_DIST_DIR: path.join(__dirname, '../dist'),
+      COPERNIC_AGENTS_DIR: agentsDir,
+      COPERNIC_DATA_DIR: dataDir,
+      ...(envFile ? { COPERNIC_ENV_FILE: envFile } : {}),
+    },
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+
+  const serverUrl = `http://127.0.0.1:${port}`;
+  await waitForServerReady(serverUrl);
+  return serverUrl;
+}
+
+function configureMediaPermissions() {
+  const allowedPermissions = new Set([
+    'media',
+    'mediaKeySystem',
+    'notifications',
+    'fullscreen',
+    'clipboard-sanitized-write',
+  ]);
+  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+    return allowedPermissions.has(permission);
+  });
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    callback(allowedPermissions.has(permission));
+  });
+}
+
+async function createHudWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
+    minWidth: 1024,
+    minHeight: 680,
     fullscreen: false,
     frame: false,
     backgroundColor: '#000000',
@@ -18,11 +149,18 @@ function createHudWindow() {
     },
   });
 
-  const devUrl = process.env.COPERNIC_HUD_URL || 'http://localhost:3000';
   if (process.env.NODE_ENV === 'development') {
-    mainWindow.loadURL(devUrl);
+    const devUrl = process.env.COPERNIC_HUD_URL || 'http://localhost:3000';
+    await mainWindow.loadURL(devUrl);
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    maybeStartLocalPythonBackend();
+    const serverScript = path.join(__dirname, 'server.cjs');
+    if (fs.existsSync(serverScript)) {
+      const localUrl = await startEmbeddedCopernicServer();
+      await mainWindow.loadURL(localUrl);
+    } else {
+      await mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    }
   }
 
   mainWindow.on('closed', () => {
@@ -30,8 +168,9 @@ function createHudWindow() {
   });
 }
 
-app.whenReady().then(() => {
-  createHudWindow();
+app.whenReady().then(async () => {
+  configureMediaPermissions();
+  await createHudWindow();
 
   globalShortcut.register('Control+Space', () => {
     if (!mainWindow) return;
@@ -71,6 +210,25 @@ app.whenReady().then(() => {
   });
 });
 
+function cleanupChildProcesses() {
+  if (embeddedServerProcess && !embeddedServerProcess.killed) {
+    embeddedServerProcess.kill();
+    embeddedServerProcess = null;
+  }
+  if (pythonBackendProcess && !pythonBackendProcess.killed) {
+    pythonBackendProcess.kill();
+    pythonBackendProcess = null;
+  }
+}
+
+app.on('window-all-closed', () => {
+  cleanupChildProcesses();
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
+
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
+  cleanupChildProcesses();
 });

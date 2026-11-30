@@ -1,12 +1,23 @@
 {
   "appId": "ai.copernic.desktop.hud",
   "productName": "Copernic AI",
+  "asar": true,
   "directories": {
     "output": "release"
   },
   "files": [
     "dist/**/*",
     "dist-electron/**/*"
+  ],
+  "extraResources": [
+    {
+      "from": "../agents",
+      "to": "agents"
+    },
+    {
+      "from": "../.env.example",
+      "to": ".env.example"
+    }
   ],
   "win": {
     "target": [

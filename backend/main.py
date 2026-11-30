@@ -136,6 +136,12 @@ class CallInitiatePayload(BaseModel):
     target: str = "android"
 
 
+class SttPayload(BaseModel):
+    base64Data: str
+    mimeType: str = "audio/webm"
+    lang: str = "fr-FR"
+
+
 @app.on_event("startup")
 async def on_startup() -> None:
     agents.start_watching()
@@ -323,6 +329,36 @@ def api_delete_voice(voice_id: str):
     if not voice.delete_imported_voice(voice_id):
         raise HTTPException(status_code=404, detail="Voix introuvable")
     return {"ok": True, "imported_voices": voice.list_imported_voices()}
+
+
+@app.post("/api/stt")
+def api_local_stt(payload: SttPayload):
+    import base64
+
+    try:
+        raw = base64.b64decode(payload.base64Data)
+        text = voice.transcribe_audio_bytes(raw, lang=payload.lang)
+        return {"ok": True, "text": text, "engine": "faster-whisper"}
+    except Exception as exc:
+        return {"ok": False, "fallback": True, "error": str(exc)}
+
+
+@app.post("/api/voice/listen/start")
+def api_voice_listen_start():
+    loop = asyncio.get_event_loop()
+
+    def _on_transcript(text: str, wake_hit: bool):
+        asyncio.run_coroutine_threadsafe(
+            broadcast_event("voice_transcript", {"text": text, "wake_hit": wake_hit}),
+            loop,
+        )
+
+    return voice.start_listening(_on_transcript)
+
+
+@app.post("/api/voice/listen/stop")
+def api_voice_listen_stop():
+    return voice.stop_listening()
 
 
 @app.post("/api/os/shell")

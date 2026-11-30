@@ -55,6 +55,7 @@ interface HudWidgetsProps {
   isAgentLocked: boolean;
   onChangeModel: (provider: ProviderId, model: string) => void;
   micActive: boolean;
+  micStatusLabel?: string;
   onToggleMic: () => void;
   mobileTransport: 'wifi' | 'bluetooth' | 'disconnected';
   callState: CallSessionState;
@@ -89,6 +90,7 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
   isAgentLocked,
   onChangeModel,
   micActive,
+  micStatusLabel,
   onToggleMic,
   mobileTransport,
   callState,
@@ -327,8 +329,8 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
                 : 'border-white/15 bg-[#090c12] text-slate-200 hover:border-white/30'
             }`}
           >
-            {micActive ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
-            <span>{micActive ? 'Écoute' : 'Micro'}</span>
+            {micActive ? <Mic className="h-4 w-4 animate-pulse" /> : <MicOff className="h-4 w-4" />}
+            <span>{micActive ? micStatusLabel || 'Écoute' : 'Micro'}</span>
           </button>
 
           <button

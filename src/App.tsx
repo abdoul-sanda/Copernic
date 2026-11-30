@@ -141,10 +141,31 @@ export default function App() {
   const micStreamRef = useRef<MediaStream | null>(null);
   const rafAudioRef = useRef<number>(0);
   const speechRecRef = useRef<{ stop?: () => void } | null>(null);
+  const activeRecorderRef = useRef<MediaRecorder | null>(null);
+  const micDesiredRef = useRef<boolean>(false);
+  const isCopernicSpeakingRef = useRef<boolean>(false);
+  const isBusyRef = useRef<boolean>(false);
+  const [micStatusLabel, setMicStatusLabel] = useState<string>('');
   const activeTtsAudioRef = useRef<HTMLAudioElement | null>(null);
   const ttsAmpTimerRef = useRef<number>(0);
   const criticalStreakRef = useRef<number>(0);
   const lastCriticalSpokenAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    isBusyRef.current = isBusy;
+  }, [isBusy]);
+
+  useEffect(() => {
+    const electronApi = (
+      window as unknown as {
+        copernicElectron?: {
+          getStartupEnabled?: () => Promise<boolean>;
+          setStartupEnabled?: (v: boolean) => Promise<boolean>;
+        };
+      }
+    ).copernicElectron;
+    electronApi?.getStartupEnabled?.().then((val) => setStartupEnabled(Boolean(val))).catch(() => {});
+  }, []);
 
   const updatePreferences = useCallback((patch: Partial<CopernicPreferences>) => {
     setPreferences((prev) => {
@@ -271,6 +292,7 @@ export default function App() {
           if (maleMatch) utter.voice = maleMatch;
         }
         let ampTimer = 0;
+        let finished = false;
         utter.onstart = () => {
           setOrbState('speaking');
           let phase = 0;
@@ -280,6 +302,8 @@ export default function App() {
           }, 60);
         };
         const finish = () => {
+          if (finished) return;
+          finished = true;
           window.clearInterval(ampTimer);
           setAudioLevel(0);
           setOrbState(targetNextState);
@@ -290,8 +314,8 @@ export default function App() {
         window.speechSynthesis.speak(utter);
 
         window.setTimeout(() => {
-          if (ampTimer === 0) onDone?.();
-        }, 450);
+          if (ampTimer === 0 && !finished) finish();
+        }, 650);
       } catch {
         setOrbState(targetNextState);
         onDone?.();
@@ -310,9 +334,18 @@ export default function App() {
       },
     ) => {
       stopActivePlayback();
-      const targetNextState = options?.nextOrbState ?? (callState === 'active' ? 'call' : 'idle');
+      isCopernicSpeakingRef.current = true;
+      const targetNextState =
+        options?.nextOrbState ??
+        (micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle');
       const targetLang = options?.langOverride || preferences.language;
       const activeImportedVoice = importedVoices.find((v) => v.id === preferences.importedVoiceId);
+      const normalizedText = normalizeTextForSpeech(text, targetLang) || text;
+
+      const finishSpeaking = () => {
+        isCopernicSpeakingRef.current = false;
+        options?.onDone?.();
+      };
 
       // Synthesize with calm, unhurried male Gemini 3.8 Neural TTS by default (or imported voice profile)
       try {
@@ -326,7 +359,7 @@ export default function App() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            text,
+            text: normalizedText,
             voiceId: activeImportedVoice?.id || undefined,
             prebuiltVoice: activeImportedVoice?.prebuiltMatch || preferences.prebuiltVoice || 'Charon',
             lang: targetLang,
@@ -349,7 +382,7 @@ export default function App() {
             activeTtsAudioRef.current = null;
             setAudioLevel(0);
             setOrbState(targetNextState);
-            options?.onDone?.();
+            finishSpeaking();
           };
           audio.onended = cleanupAudio;
           audio.onerror = cleanupAudio;
@@ -361,12 +394,12 @@ export default function App() {
       }
 
       speakWithBrowserFallback(
-        text,
+        normalizedText,
         targetLang,
         targetNextState,
         activeImportedVoice?.suggestedPitch,
         activeImportedVoice?.suggestedRate,
-        options?.onDone,
+        finishSpeaking,
       );
     },
     [
@@ -441,9 +474,14 @@ export default function App() {
           },
         ]);
         if (ok && data.text) {
-          speakResponse(replyText);
+          speakResponse(replyText, {
+            nextOrbState: micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle',
+            onDone: () => {
+              if (micDesiredRef.current) setMicStatusLabel('Parlez maintenant...');
+            },
+          });
         } else {
-          setOrbState(callState === 'active' ? 'call' : 'idle');
+          setOrbState(micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle');
         }
       } catch (err) {
         setTranscript((prev) => [
@@ -474,7 +512,16 @@ export default function App() {
   );
 
   const stopMicCapture = useCallback(() => {
+    micDesiredRef.current = false;
     cancelAnimationFrame(rafAudioRef.current);
+    try {
+      if (activeRecorderRef.current && activeRecorderRef.current.state !== 'inactive') {
+        activeRecorderRef.current.stop();
+      }
+    } catch {
+      // ignore
+    }
+    activeRecorderRef.current = null;
     try {
       speechRecRef.current?.stop?.();
     } catch {
@@ -486,82 +533,380 @@ export default function App() {
     audioCtxRef.current?.close().catch(() => {});
     audioCtxRef.current = null;
     setMicActive(false);
+    setMicStatusLabel('');
     setAudioLevel(0);
-    setOrbState(callState === 'active' ? 'call' : 'idle');
+    setOrbState(isCopernicSpeakingRef.current ? 'speaking' : callState === 'active' ? 'call' : 'idle');
   }, [callState]);
+
+  const startBrowserSpeechFallback = useCallback(() => {
+    const SpeechRec =
+      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
+        .SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
+
+    if (!SpeechRec || !micDesiredRef.current) return;
+    try {
+      const rec = new SpeechRec() as {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: (evt: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void;
+        onerror: (evt: { error?: string }) => void;
+        onend: () => void;
+        start: () => void;
+        stop: () => void;
+      };
+      rec.lang = preferences.language;
+      rec.continuous = true;
+      rec.interimResults = false;
+      rec.onresult = (evt) => {
+        if (isCopernicSpeakingRef.current || isBusyRef.current) return;
+        const last = evt.results[evt.results.length - 1];
+        const text = last?.[0]?.transcript?.trim() || '';
+        if (!text) return;
+        if (!preferences.wakeWordEnabled || detectWakeWord(text, 'copernic')) {
+          handleSendPrompt(text);
+        }
+      };
+      rec.onerror = (evt) => {
+        if (evt.error === 'network' || evt.error === 'not-allowed') {
+          setMicStatusLabel('Clé GEMINI_API_KEY requise pour STT hors Chrome');
+          pushNotification(
+            'Transcription vocale limitée',
+            'Configurez GEMINI_API_KEY (ou activez le backend Python Whisper) pour transcrire votre voix.',
+          );
+        }
+      };
+      rec.onend = () => {
+        if (micDesiredRef.current && speechRecRef.current === rec) {
+          window.setTimeout(() => {
+            if (micDesiredRef.current) {
+              try {
+                rec.start();
+              } catch {
+                // ignore
+              }
+            }
+          }, 300);
+        }
+      };
+      speechRecRef.current = rec;
+      rec.start();
+    } catch {
+      // ignore
+    }
+  }, [handleSendPrompt, preferences.language, preferences.wakeWordEnabled, pushNotification]);
 
   const startMicCapture = useCallback(async () => {
     const greeting = (preferences.wakeGreeting || 'Welcome Sir').trim();
+    micDesiredRef.current = true;
     setMicActive(true);
+    setDrawerOpen(true);
+    setMicStatusLabel('Salutation...');
     pushNotification('Microphone activé', `Salutation initiale : "${greeting}" (${displayedAgentName})`);
 
-    // Speak "Welcome Sir" in English first, even when global language is French
+    // Speak "Welcome Sir" in English first while pausing VAD capture so Copernic doesn't hear itself
     speakResponse(greeting, {
       langOverride: 'en-US',
       nextOrbState: 'listening',
+      onDone: () => {
+        if (micDesiredRef.current) setMicStatusLabel('Parlez maintenant...');
+      },
     });
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (!micDesiredRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       micStreamRef.current = stream;
       const ctx = new AudioContext();
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
+      }
       audioCtxRef.current = ctx;
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
+      analyser.fftSize = 1024;
       src.connect(analyser);
-      const bins = new Uint8Array(analyser.frequencyBinCount);
+      const timeData = new Uint8Array(analyser.fftSize);
+
+      const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'].find(
+        (m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m),
+      );
+
+      let chunks: BlobPart[] = [];
+      let speakingDetected = false;
+      let speechStartAt = 0;
+      let lastVoiceAt = 0;
+      let segmentStartAt = performance.now();
+      let discardCurrentSegment = false;
+      let transcribing = false;
+      let noiseFloor = 0.004;
+
+      const transcribeBlob = async (blob: Blob) => {
+        if (blob.size < 1200) return;
+        transcribing = true;
+        setMicStatusLabel('Transcription...');
+        try {
+          const base64Data = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const res = String(reader.result || '');
+              const idx = res.indexOf(',');
+              resolve(idx >= 0 ? res.slice(idx + 1) : res);
+            };
+            reader.onerror = () => reject(new Error('Lecture audio impossible'));
+            reader.readAsDataURL(blob);
+          });
+
+          let transcriptText = '';
+          let needsFallback = false;
+
+          if (localWindowsBridge) {
+            try {
+              const localRes = await safeFetchJson<{ ok?: boolean; text?: string }>('http://127.0.0.1:8765/api/stt', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  base64Data,
+                  mimeType: blob.type || 'audio/webm',
+                  lang: preferences.language,
+                }),
+              });
+              if (localRes.ok && localRes.data.ok && localRes.data.text) {
+                transcriptText = localRes.data.text.trim();
+              }
+            } catch {
+              // continue to main /api/stt
+            }
+          }
+
+          if (!transcriptText) {
+            const sttRes = await safeFetchJson<{ ok?: boolean; text?: string; fallback?: boolean; error?: string }>(
+              '/api/stt',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  base64Data,
+                  mimeType: blob.type || 'audio/webm',
+                  lang: preferences.language,
+                }),
+              },
+            );
+            if (sttRes.data.fallback) {
+              needsFallback = true;
+            } else if (sttRes.ok && sttRes.data.ok) {
+              transcriptText = (sttRes.data.text || '').trim();
+            }
+          }
+
+          if (needsFallback) {
+            startBrowserSpeechFallback();
+            return;
+          }
+
+          const cleanTranscript = /^(\d{1,2}:\d{2}(:\d{2})?|\[[^\]]*\]|\([^)]*\)|silence|\.+)$/i.test(transcriptText)
+            ? ''
+            : transcriptText;
+
+          if (cleanTranscript) {
+            if (!preferences.wakeWordEnabled || detectWakeWord(cleanTranscript, 'copernic')) {
+              await handleSendPrompt(cleanTranscript);
+            } else {
+              pushNotification(
+                'Mot-clé « Copernic » requis',
+                `Entendu : "${cleanTranscript}" (désactivez le mot-clé dans Paramètres pour parler directement).`,
+              );
+            }
+          }
+        } catch (err) {
+          pushNotification('Erreur transcription', (err as Error).message);
+        } finally {
+          transcribing = false;
+          if (micDesiredRef.current && !isCopernicSpeakingRef.current && !isBusyRef.current) {
+            setMicStatusLabel('Parlez maintenant...');
+          }
+        }
+      };
+
+      const startRecorderSegment = () => {
+        if (!micDesiredRef.current || typeof MediaRecorder === 'undefined') return;
+        try {
+          const rec = preferredMime ? new MediaRecorder(stream, { mimeType: preferredMime }) : new MediaRecorder(stream);
+          chunks = [];
+          speakingDetected = false;
+          speechStartAt = 0;
+          lastVoiceAt = 0;
+          segmentStartAt = performance.now();
+          discardCurrentSegment = false;
+
+          rec.ondataavailable = (ev) => {
+            if (ev.data.size > 0) chunks.push(ev.data);
+          };
+          rec.onstop = () => {
+            const shouldTranscribe = !discardCurrentSegment && speakingDetected && chunks.length > 0;
+            const blob = shouldTranscribe ? new Blob(chunks, { type: rec.mimeType || 'audio/webm' }) : null;
+            chunks = [];
+            speakingDetected = false;
+            if (blob) {
+              transcribeBlob(blob).finally(() => {
+                if (micDesiredRef.current && activeRecorderRef.current === null) {
+                  startRecorderSegment();
+                }
+              });
+            } else if (micDesiredRef.current && !isCopernicSpeakingRef.current && !isBusyRef.current) {
+              startRecorderSegment();
+            }
+          };
+
+          activeRecorderRef.current = rec;
+          rec.start(250);
+        } catch {
+          startBrowserSpeechFallback();
+        }
+      };
+
+      if (typeof MediaRecorder !== 'undefined') {
+        startRecorderSegment();
+      } else {
+        startBrowserSpeechFallback();
+      }
 
       const sample = () => {
-        analyser.getByteFrequencyData(bins);
-        let sum = 0;
-        for (let i = 0; i < bins.length; i++) sum += bins[i];
-        const avg = sum / bins.length / 255;
-        setAudioLevel(Math.min(1, avg * 2.6));
+        if (!micDesiredRef.current) return;
+        analyser.getByteTimeDomainData(timeData);
+        let sq = 0;
+        for (let i = 0; i < timeData.length; i++) {
+          const v = (timeData[i] - 128) / 128;
+          sq += v * v;
+        }
+        const rms = Math.sqrt(sq / timeData.length);
+        const now = performance.now();
+
+        if (isCopernicSpeakingRef.current || isBusyRef.current || transcribing) {
+          if (
+            activeRecorderRef.current &&
+            activeRecorderRef.current.state === 'recording' &&
+            !speakingDetected
+          ) {
+            discardCurrentSegment = true;
+            try {
+              activeRecorderRef.current.stop();
+            } catch {
+              // ignore
+            }
+            activeRecorderRef.current = null;
+          }
+        } else {
+          if (
+            typeof MediaRecorder !== 'undefined' &&
+            (!activeRecorderRef.current || activeRecorderRef.current.state === 'inactive')
+          ) {
+            startRecorderSegment();
+          }
+
+          setAudioLevel(Math.min(1, rms * 5.2));
+          const dynamicThreshold = Math.max(0.011, Math.min(0.032, noiseFloor * 2.5));
+          if (!speakingDetected && rms < dynamicThreshold) {
+            noiseFloor = noiseFloor * 0.97 + rms * 0.03;
+          }
+          if (rms > dynamicThreshold) {
+            if (!speakingDetected) {
+              speakingDetected = true;
+              speechStartAt = now;
+              setMicStatusLabel('Voix captée...');
+            }
+            lastVoiceAt = now;
+          }
+
+          if (!speakingDetected && now - segmentStartAt > 10000 && activeRecorderRef.current?.state === 'recording') {
+            discardCurrentSegment = true;
+            try {
+              activeRecorderRef.current.stop();
+            } catch {
+              // ignore
+            }
+            activeRecorderRef.current = null;
+          } else if (
+            speakingDetected &&
+            ((now - lastVoiceAt > 1000 && now - speechStartAt > 320) || now - speechStartAt > 15000) &&
+            activeRecorderRef.current?.state === 'recording'
+          ) {
+            const recToStop = activeRecorderRef.current;
+            activeRecorderRef.current = null;
+            discardCurrentSegment = false;
+            try {
+              recToStop.stop();
+            } catch {
+              // ignore
+            }
+          }
+        }
+
         rafAudioRef.current = requestAnimationFrame(sample);
       };
       sample();
-
-      const SpeechRec =
-        (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
-          .SpeechRecognition ||
-        (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
-
-      if (SpeechRec) {
-        const rec = new SpeechRec() as {
-          lang: string;
-          continuous: boolean;
-          interimResults: boolean;
-          onresult: (evt: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void;
-          start: () => void;
-          stop: () => void;
-        };
-        rec.lang = preferences.language;
-        rec.continuous = preferences.wakeWordEnabled;
-        rec.interimResults = false;
-        rec.onresult = (evt) => {
-          const last = evt.results[evt.results.length - 1];
-          const text = last?.[0]?.transcript?.trim() || '';
-          if (!text) return;
-          if (!preferences.wakeWordEnabled || detectWakeWord(text, 'copernic')) {
-            handleSendPrompt(text);
-          }
-        };
-        speechRecRef.current = rec;
-        rec.start();
-      }
-    } catch {
-      setAudioLevel(0.42);
+    } catch (err) {
+      micDesiredRef.current = false;
+      setMicActive(false);
+      setMicStatusLabel('');
+      setOrbState(callState === 'active' ? 'call' : 'idle');
+      const msg = (err as Error).message || 'Permission microphone refusée ou micro absent.';
+      pushNotification('Microphone inaccessible', msg);
+      setTranscript((prev) => [
+        ...prev,
+        {
+          id: `mic-err-${Date.now()}`,
+          role: 'system',
+          text: `Micro inaccessible : ${msg}`,
+          timestamp: new Date().toLocaleTimeString(preferences.language, {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }),
+        },
+      ]);
     }
   }, [
+    callState,
     displayedAgentName,
     handleSendPrompt,
+    localWindowsBridge,
     preferences.language,
     preferences.wakeGreeting,
     preferences.wakeWordEnabled,
     pushNotification,
     speakResponse,
+    startBrowserSpeechFallback,
   ]);
+
+  // Global Windows Electron shortcut Ctrl+Space -> toggle microphone
+  useEffect(() => {
+    const electronApi = (
+      window as unknown as {
+        copernicElectron?: {
+          onToggleMic?: (cb: () => void) => () => void;
+        };
+      }
+    ).copernicElectron;
+    if (!electronApi?.onToggleMic) return;
+    return electronApi.onToggleMic(() => {
+      if (micDesiredRef.current) {
+        stopMicCapture();
+      } else {
+        startMicCapture();
+      }
+    });
+  }, [startMicCapture, stopMicCapture]);
 
   // Proactive watchdog: only speaks/alerts on genuinely critical sustained metrics (CPU >= 90%, RAM >= 92%, etc.)
   useEffect(() => {
@@ -738,6 +1083,7 @@ export default function App() {
           pushNotification('Modèle actif', `${MULTI_API_PROVIDERS[prov].label} · ${mdl}`);
         }}
         micActive={micActive}
+        micStatusLabel={micStatusLabel}
         onToggleMic={() => (micActive ? stopMicCapture() : startMicCapture())}
         mobileTransport={mobileTransport}
         callState={callState}
@@ -837,6 +1183,12 @@ export default function App() {
         onToggleStartup={(enabled) => {
           setStartupEnabled(enabled);
           localStorage.setItem('copernic_windows_startup', enabled ? '1' : '0');
+          const electronApi = (
+            window as unknown as {
+              copernicElectron?: { setStartupEnabled?: (v: boolean) => Promise<boolean> };
+            }
+          ).copernicElectron;
+          electronApi?.setStartupEnabled?.(enabled).catch(() => {});
         }}
         onboardingCompleted={onboardingCompleted}
         onOpenOnboarding={() => setOnboardingOpen(true)}

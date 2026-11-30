@@ -114,13 +114,38 @@ test('buildPersonalizedSystemPrompt injects userTitle, language, memories, skill
   assert.ok(alertPrompt.includes('CPU critique à 97%'));
 });
 
-test('normalizeTextForSpeech converts English tech terms for natural French TTS pronunciation', () => {
-  const normalized = normalizeTextForSpeech('Lance **OpenCode** sur `GitHub` via Bluetooth et WebRTC.', 'fr-FR');
-  assert.ok(normalized.includes('Opène Code'));
-  assert.ok(normalized.includes('Guite-heub'));
-  assert.ok(normalized.includes('Bloutouf'));
-  assert.ok(normalized.includes('Web R-T-C'));
-  assert.equal(normalized.includes('**'), false);
+test('normalizeTextForSpeech converts English tech terms and irregular non-literal words for French & English TTS', () => {
+  const frTech = normalizeTextForSpeech(
+    'Lance **OpenCode** sur `GitHub` via Bluetooth, WebRTC et setup.ps1 (100%).',
+    'fr-FR',
+  );
+  assert.ok(frTech.includes('Opène Code'));
+  assert.ok(frTech.includes('Guite-heub'));
+  assert.ok(frTech.includes('Bloutouf'));
+  assert.ok(frTech.includes('Web R-T-C'));
+  assert.ok(frTech.includes('sète-eup point pé-èsse-un'));
+  assert.ok(frTech.includes('100 pour cent'));
+  assert.equal(frTech.includes('**'), false);
+
+  const frIrregular = normalizeTextForSpeech(
+    "En août, un paon et une femme coupent un oignon avant l'orchestre et le chaos.",
+    'fr-FR',
+  );
+  assert.ok(frIrregular.includes('oût'));
+  assert.ok(frIrregular.includes('pan'));
+  assert.ok(frIrregular.includes('fame'));
+  assert.ok(frIrregular.includes('ognon'));
+  assert.ok(frIrregular.includes('orkestre'));
+  assert.ok(frIrregular.includes('kao'));
+
+  const enIrregular = normalizeTextForSpeech(
+    'OpenCode uses WebRTC and kubectl via SQL.',
+    'en-US',
+  );
+  assert.ok(enIrregular.includes('Open Code'));
+  assert.ok(enIrregular.includes('Web R T C'));
+  assert.ok(enIrregular.includes('Kube C T L'));
+  assert.ok(enIrregular.includes('S Q L'));
 });
 
 test('evaluateTelemetryAlerts stays silent on normal telemetry and fires only on critical metrics', () => {

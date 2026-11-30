@@ -140,14 +140,15 @@ if (-not (Test-Path "backend\.env") -and (Test-Path "backend\.env.example")) {
     Copy-Item "backend\.env.example" "backend\.env"
 }
 
-# 5. Installation des dependances Desktop HUD (Electron)
-Write-Host "`n[3/6] Installation de l'enveloppe Desktop Electron (/desktop-hud)..." -ForegroundColor White
+# 5. Installation et compilation du Desktop HUD Electron 64 bits (/desktop-hud)
+Write-Host "`n[3/6] Installation et build Desktop HUD Electron x64 (/desktop-hud)..." -ForegroundColor White
 $desktopDir = Join-Path $ProjectRoot "desktop-hud"
 Invoke-NpmInstallClean -WorkingDir $desktopDir
 Push-Location $desktopDir
-npx tsc -p electron/tsconfig.json
 if ($BuildExe) {
     npm run dist:win
+} else {
+    npm run build
 }
 Pop-Location
 

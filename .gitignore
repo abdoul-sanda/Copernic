@@ -1,7 +1,17 @@
 node_modules/
+desktop-hud/node_modules/
+desktop-hud/dist/
+desktop-hud/dist-electron/
+desktop-hud/release/
+android-app/node_modules/
+backend/.venv/
+backend/__pycache__/
+backend/data/
+backend/dist/
 build/
 dist/
 coverage/
+.playwright-cli/
 .DS_Store
 *.log
 .env*
