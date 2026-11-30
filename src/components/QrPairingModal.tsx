@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Bluetooth, Copy, Check, ExternalLink, Smartphone, Wifi, X } from 'lucide-react';
+import { safeFetchJson } from '../App';
 
 interface PairingInfo {
   ip: string;
@@ -28,12 +29,10 @@ export const QrPairingModal: React.FC<QrPairingModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
-    fetch('/api/pairing/info')
-      .then(async (r) => {
-        const raw = await r.text();
-        return JSON.parse(raw) as PairingInfo;
+    safeFetchJson<PairingInfo>('/api/pairing/info')
+      .then((res) => {
+        if (res.ok && res.data) setInfo(res.data);
       })
-      .then(setInfo)
       .catch(() => {});
   }, [isOpen]);
 

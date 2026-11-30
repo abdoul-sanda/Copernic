@@ -538,6 +538,15 @@ function collectMonorepoIndex() {
 
 async function startServer() {
   const app = express();
+  app.use((req, res, next) => {
+    res.header('Access-Control-Allow-Origin', '*');
+    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(200);
+    }
+    next();
+  });
   app.use(express.json({ limit: '16mb' }));
 
   app.get('/api/telemetry', (_req, res) => {
@@ -913,7 +922,7 @@ async function startServer() {
   });
 
   app.post('/api/chat', async (req, res) => {
-    const { prompt, provider, model, lockedAgentId, preferences, memories, skills, mcps } = req.body || {};
+    const { prompt, provider, model, lockedAgentId, preferences, memories, skills, mcps, clientApiKey } = req.body || {};
     if (!prompt || typeof prompt !== 'string') {
       return res.status(400).json({ error: 'Prompt requis' });
     }
@@ -926,7 +935,12 @@ async function startServer() {
     const rawModel = model || routedAgent?.model || MULTI_API_PROVIDERS[activeProvider].models[0];
     const activeModel = rawModel === 'gemini-2.5-flash' ? 'gemini-3.1-flash-lite' : rawModel;
     const cfg = MULTI_API_PROVIDERS[activeProvider] || MULTI_API_PROVIDERS.google;
-    const apiKey = getKeyForEnv(cfg.envKey);
+    let apiKey = getKeyForEnv(cfg.envKey);
+    if (!apiKey && typeof clientApiKey === 'string' && clientApiKey.trim()) {
+      apiKey = clientApiKey.trim();
+      runtimeKeys[cfg.envKey] = apiKey;
+      saveRuntimeKeysToDisk();
+    }
 
     const diskExtensions = loadExtensionsFromDisk();
     const activeMemories = Array.isArray(memories) ? (memories as ImportedMemoryProfile[]) : loadMemoriesFromDisk();

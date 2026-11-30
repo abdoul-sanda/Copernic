@@ -36,6 +36,10 @@
     "oneClick": false,
     "allowToChangeInstallationDirectory": true,
     "createDesktopShortcut": true,
-    "createStartMenuShortcut": true
+    "createStartMenuShortcut": true,
+    "shortcutName": "Copernic AI",
+    "uninstallDisplayName": "Copernic AI",
+    "deleteAppDataOnUninstall": false,
+    "runAfterFinish": true
   }
 }

@@ -105,13 +105,34 @@ interface ControlCenterModalProps {
   onRunPrompt: (prompt: string) => void;
 }
 
-async function safeJson<T>(res: Response): Promise<T> {
-  const raw = await res.text();
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    throw new Error(raw.startsWith('<') ? `Réponse serveur inattendue (HTTP ${res.status})` : raw || `HTTP ${res.status}`);
+function getModalCandidateUrls(path: string): string[] {
+  const clean = path.startsWith('/') ? path : `/${path}`;
+  if (typeof window !== 'undefined') {
+    const loc = window.location;
+    if (loc.protocol === 'file:' || loc.port !== '3000') {
+      return [`http://127.0.0.1:3000${clean}`, clean, `http://localhost:3000${clean}`];
+    }
   }
+  return [clean, `http://127.0.0.1:3000${clean}`];
+}
+
+async function fetchModalApi<T>(path: string, init?: RequestInit): Promise<T> {
+  const candidates = getModalCandidateUrls(path);
+  let lastErr: Error | null = null;
+  for (const url of candidates) {
+    try {
+      const res = await fetch(url, init);
+      const text = await res.text();
+      if (text.trim().startsWith('<') || res.headers.get('content-type')?.includes('text/html')) {
+        lastErr = new Error(`Le serveur API a renvoyé du HTML au lieu de JSON (HTTP ${res.status}).`);
+        continue;
+      }
+      return JSON.parse(text) as T;
+    } catch (err) {
+      lastErr = err as Error;
+    }
+  }
+  throw lastErr || new Error(`Impossible de contacter le serveur Copernic.`);
 }
 
 export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
@@ -152,7 +173,18 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   onOpenQrModal,
   onRunPrompt,
 }) => {
-  const [keys, setKeys] = useState<Record<string, string>>({});
+  const [keys, setKeys] = useState<Record<string, string>>(() => {
+    try {
+      const saved = localStorage.getItem('copernic_api_keys');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return {};
+  });
   const [providerStatus, setProviderStatus] = useState<Record<string, boolean>>({});
   const [testResults, setTestResults] = useState<Record<string, string>>({});
   const [opencodeUrl, setOpencodeUrl] = useState(MULTI_API_PROVIDERS.opencode.baseUrl);
@@ -192,8 +224,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
-    fetch('/api/providers')
-      .then((r) => safeJson<{ providers?: Array<{ id: string; configured: boolean }> }>(r))
+    fetchModalApi<{ providers?: Array<{ id: string; configured: boolean }> }>('/api/providers')
       .then((data) => {
         const map: Record<string, boolean> = {};
         for (const p of data.providers || []) {
@@ -216,23 +247,34 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   if (!isOpen) return null;
 
   const saveKeys = async () => {
+    // 1. Immediately persist to localStorage for instant client-side resiliency
     try {
-      const res = await fetch('/api/providers/keys', {
+      localStorage.setItem('copernic_api_keys', JSON.stringify(keys));
+      if (keys.GEMINI_API_KEY?.trim()) {
+        localStorage.setItem('copernic_gemini_key', keys.GEMINI_API_KEY.trim());
+      } else {
+        localStorage.removeItem('copernic_gemini_key');
+      }
+    } catch {
+      // ignore
+    }
+
+    // 2. Persist to backend on disk (backend/data/api_keys.json)
+    try {
+      const data = await fetchModalApi<{ providers?: Array<{ id: string; configured: boolean }> }>('/api/providers/keys', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ keys }),
       });
-      const data = await safeJson<{ providers?: Array<{ id: string; configured: boolean }> }>(res);
       const map: Record<string, boolean> = {};
       for (const p of data.providers || []) map[p.id] = Boolean(p.configured);
       setProviderStatus(map);
-      setTestResults((prev) => ({ ...prev, _saved: 'Clés enregistrées et persistées localement.' }));
-    } catch (err) {
-      const msg = (err as Error).message || '';
-      const friendly = /failed to fetch|networkerror/i.test(msg)
-        ? 'Serveur local Copernic inaccessible (port 3000). Fermez et relancez via start-copernic.bat.'
-        : msg;
-      setTestResults((prev) => ({ ...prev, _saved: `Erreur: ${friendly}` }));
+      setTestResults((prev) => ({ ...prev, _saved: 'Clés enregistrées et persistées (sur disque et dans le HUD).' }));
+    } catch {
+      setTestResults((prev) => ({
+        ...prev,
+        _saved: 'Clés enregistrées localement dans votre session HUD Copernic.',
+      }));
     }
   };
 
@@ -240,7 +282,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
     const cfg = MULTI_API_PROVIDERS[prov];
     setTestResults((prev) => ({ ...prev, [prov]: 'Test en cours...' }));
     try {
-      const res = await fetch('/api/providers/test', {
+      const data = await fetchModalApi<{ ok?: boolean; reply?: string; error?: string; status?: number }>('/api/providers/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -249,7 +291,6 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
           baseUrl: prov === 'opencode' ? opencodeUrl : undefined,
         }),
       });
-      const data = await safeJson<{ ok?: boolean; reply?: string; error?: string; status?: number }>(res);
       setTestResults((prev) => ({
         ...prev,
         [prov]: data.ok ? `Connecté (${data.reply || 'HTTP 200'})` : `Échec: ${data.error || data.status}`,
@@ -273,13 +314,12 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
     for (const file of files) {
       try {
         const content = await file.text();
-        const res = await fetch('/api/agents/import', {
+        const data = await fetchModalApi<{ agents?: CopernicAgent[]; error?: string }>('/api/agents/import', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ filename: file.name, content }),
         });
-        const data = await safeJson<{ agents?: CopernicAgent[]; error?: string }>(res);
-        if (res.ok && data.agents) {
+        if (data.agents) {
           latestAgents = data.agents;
           importedCount += 1;
         } else {
@@ -301,9 +341,8 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
 
   const handleDeleteAgent = async (agentId: string) => {
     try {
-      const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' });
-      const data = await safeJson<{ agents?: CopernicAgent[]; error?: string }>(res);
-      if (res.ok && data.agents) {
+      const data = await fetchModalApi<{ agents?: CopernicAgent[]; error?: string }>(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' });
+      if (data.agents) {
         onAgentsUpdated(data.agents);
         if (lockedAgentId === agentId) onLockAgent(null);
         setImportFeedback(`Agent "${agentId}" supprimé.`);
@@ -348,12 +387,11 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   const testMcpServer = async (mcp: McpServerConfig) => {
     setMcpTestMsg((prev) => ({ ...prev, [mcp.id]: 'Vérification...' }));
     try {
-      const res = await fetch('/api/extensions/mcp/test', {
+      const data = await fetchModalApi<{ ok?: boolean; status?: string | number; error?: string }>('/api/extensions/mcp/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ endpoint: mcp.endpoint, transport: mcp.transport }),
       });
-      const data = await safeJson<{ ok?: boolean; status?: string | number; error?: string }>(res);
       setMcpTestMsg((prev) => ({
         ...prev,
         [mcp.id]: data.ok ? `OK (${data.status ?? 'connecté'})` : `Échec: ${data.error || data.status}`,

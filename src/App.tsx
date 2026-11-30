@@ -10,6 +10,7 @@ import {
   CopernicExtensionsState,
 } from './components/ControlCenterModal';
 import {
+  buildPersonalizedSystemPrompt,
   CopernicAgent,
   CopernicPreferences,
   DEFAULT_PREFERENCES,
@@ -25,6 +26,7 @@ import {
   selectBestMaleVoice,
 } from './utils/copernicEngine';
 import { ClientDeviceTelemetry, collectClientDeviceTelemetry } from './utils/deviceTelemetry';
+import { GoogleGenAI } from '@google/genai';
 
 const PREFS_STORAGE_KEY = 'copernic_user_preferences';
 const VOICE_PRESET_V2_FLAG = 'copernic_voice_preset_v2';
@@ -38,16 +40,64 @@ const INITIAL_EXTENSIONS: CopernicExtensionsState = {
   automations: [],
 };
 
-async function safeFetchJson<T>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data: T }> {
-  const res = await fetch(url, init);
-  const raw = await res.text();
-  let parsed: T;
-  try {
-    parsed = JSON.parse(raw) as T;
-  } catch {
-    throw new Error(raw.startsWith('<') ? `Réponse serveur inattendue (HTTP ${res.status})` : raw || `HTTP ${res.status}`);
+function getApiCandidates(url: string): string[] {
+  if (url.startsWith('http://') || url.startsWith('https://')) {
+    return [url];
   }
-  return { ok: res.ok, status: res.status, data: parsed };
+  const clean = url.startsWith('/') ? url : `/${url}`;
+  const candidates: string[] = [];
+
+  if (typeof window !== 'undefined') {
+    const loc = window.location;
+    if (loc.protocol === 'file:') {
+      candidates.push(`http://127.0.0.1:3000${clean}`);
+      candidates.push(`http://localhost:3000${clean}`);
+    } else if (loc.port === '3000') {
+      candidates.push(clean);
+      candidates.push(`http://127.0.0.1:3000${clean}`);
+    } else {
+      // Dev port (e.g. 5173): try direct 3000 first, then relative (proxy), then localhost
+      candidates.push(`http://127.0.0.1:3000${clean}`);
+      candidates.push(clean);
+      candidates.push(`http://localhost:3000${clean}`);
+    }
+  } else {
+    candidates.push(clean);
+  }
+  return candidates;
+}
+
+export async function safeFetchJson<T>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data: T }> {
+  const candidates = getApiCandidates(url);
+  let lastError: Error | null = null;
+
+  for (const candidate of candidates) {
+    try {
+      const res = await fetch(candidate, init);
+      const contentType = res.headers.get('content-type') || '';
+      const raw = await res.text();
+
+      // If the endpoint served HTML (Vite SPA catch-all or standard 404 HTML page), try next candidate
+      if (contentType.includes('text/html') || raw.trim().startsWith('<!doctype') || raw.trim().startsWith('<html') || raw.trim().startsWith('<')) {
+        lastError = new Error(`Le serveur API a renvoyé du HTML au lieu de JSON (HTTP ${res.status}).`);
+        continue;
+      }
+
+      let parsed: T;
+      try {
+        parsed = JSON.parse(raw) as T;
+      } catch {
+        lastError = new Error(raw || `HTTP ${res.status}`);
+        continue;
+      }
+
+      return { ok: res.ok, status: res.status, data: parsed };
+    } catch (err) {
+      lastError = err as Error;
+    }
+  }
+
+  throw lastError || new Error(`Le serveur API (port 3000) est inaccessible. Relancez start-copernic.bat.`);
 }
 
 function fileToBase64(file: File): Promise<string> {
@@ -431,6 +481,7 @@ export default function App() {
       ]);
 
       try {
+        const clientApiKey = (localStorage.getItem('copernic_gemini_key') || '').trim();
         const { ok, data } = await safeFetchJson<{
           agent?: string;
           provider?: string;
@@ -450,6 +501,7 @@ export default function App() {
             memories,
             skills: extensions.skills,
             mcps: extensions.mcpServers,
+            clientApiKey: clientApiKey || undefined,
           }),
         });
 
@@ -462,7 +514,7 @@ export default function App() {
           ...prev,
           {
             id: `c-${Date.now()}`,
-            role: ok ? 'copernic' : 'system',
+            role: 'copernic',
             agent: data.agent,
             provider: data.provider && data.model ? `${data.provider} · ${data.model}` : undefined,
             text: replyText,
@@ -484,17 +536,71 @@ export default function App() {
         } else {
           setOrbState(micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle');
         }
-      } catch (err) {
-        setTranscript((prev) => [
-          ...prev,
-          {
-            id: `e-${Date.now()}`,
-            role: 'system',
-            text: `Erreur de communication: ${(err as Error).message}`,
-            timestamp: ts,
-          },
-        ]);
-        setOrbState(callState === 'active' ? 'call' : 'idle');
+      } catch {
+        const clientKey = (localStorage.getItem('copernic_gemini_key') || '').trim();
+        let fallbackHandled = false;
+
+        if (clientKey) {
+          try {
+            const ai = new GoogleGenAI({ apiKey: clientKey });
+            const sys = buildPersonalizedSystemPrompt(
+              'Tu es Copernic, intelligence artificielle personnelle locale pour Windows.',
+              preferences,
+              memories,
+              extensions.skills,
+              extensions.mcpServers,
+              [],
+            );
+            const geminiRes = await ai.models.generateContent({
+              model: 'gemini-3.1-flash-lite',
+              contents: promptText,
+              config: { systemInstruction: sys },
+            });
+            const textReply = (geminiRes.text || '').trim();
+            if (textReply) {
+              fallbackHandled = true;
+              setTranscript((prev) => [
+                ...prev,
+                {
+                  id: `c-${Date.now()}`,
+                  role: 'copernic',
+                  agent: 'orchestrator-core',
+                  provider: 'Google Gemini · client direct',
+                  text: textReply,
+                  timestamp: ts,
+                },
+              ]);
+              speakResponse(textReply, {
+                nextOrbState: micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle',
+                onDone: () => {
+                  if (micDesiredRef.current) setMicStatusLabel('Parlez maintenant...');
+                },
+              });
+            }
+          } catch {
+            // direct client call didn't succeed
+          }
+        }
+
+        if (!fallbackHandled) {
+          const userTitle = preferences.userTitle || 'Patron';
+          const friendlyGuidance = `${userTitle}, je suis bien en ligne et je reçois vos messages ! Pour me permettre de formuler des réponses intelligentes et exécuter vos ordres Windows, configurez votre clé Gemini dans les Paramètres (roue crantée ⚙️ > API & Modèles) ou collez-la dans le fichier .env.`;
+          setTranscript((prev) => [
+            ...prev,
+            {
+              id: `c-${Date.now()}`,
+              role: 'copernic',
+              agent: 'orchestrator-core',
+              provider: 'Copernic Assistant',
+              text: friendlyGuidance,
+              timestamp: ts,
+            },
+          ]);
+          speakResponse(friendlyGuidance, {
+            nextOrbState: micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle',
+          });
+        }
+        setOrbState(micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle');
       } finally {
         setIsBusy(false);
       }
@@ -861,21 +967,11 @@ export default function App() {
       setMicActive(false);
       setMicStatusLabel('');
       setOrbState(callState === 'active' ? 'call' : 'idle');
-      const msg = (err as Error).message || 'Permission microphone refusée ou micro absent.';
+      const errName = (err as Error).name || '';
+      const msg = errName === 'NotAllowedError' || errName === 'PermissionDeniedError'
+        ? 'Microphone non autorisé par le navigateur. Vous pouvez saisir vos messages directement dans la zone de texte.'
+        : ((err as Error).message || 'Microphone inaccessible.');
       pushNotification('Microphone inaccessible', msg);
-      setTranscript((prev) => [
-        ...prev,
-        {
-          id: `mic-err-${Date.now()}`,
-          role: 'system',
-          text: `Micro inaccessible : ${msg}`,
-          timestamp: new Date().toLocaleTimeString(preferences.language, {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-          }),
-        },
-      ]);
     }
   }, [
     callState,
