@@ -52,14 +52,17 @@ function getApiCandidates(url: string): string[] {
     if (loc.protocol === 'file:') {
       candidates.push(`http://127.0.0.1:3000${clean}`);
       candidates.push(`http://localhost:3000${clean}`);
-    } else if (loc.port === '3000') {
+    } else if (loc.protocol === 'https:') {
+      // Browsers block Mixed Content (fetching http://127.0.0.1 from https://)
       candidates.push(clean);
-      candidates.push(`http://127.0.0.1:3000${clean}`);
-    } else {
+    } else if (loc.port === '5173') {
       // Dev port (e.g. 5173): try direct 3000 first, then relative (proxy), then localhost
       candidates.push(`http://127.0.0.1:3000${clean}`);
       candidates.push(clean);
       candidates.push(`http://localhost:3000${clean}`);
+    } else {
+      candidates.push(clean);
+      candidates.push(`http://127.0.0.1:3000${clean}`);
     }
   } else {
     candidates.push(clean);

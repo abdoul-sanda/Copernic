@@ -996,31 +996,89 @@ async function startServer() {
         telemetryAlerts,
       );
       if (activeProvider === 'google') {
-        const ai = new GoogleGenAI({ apiKey });
-        // Prioritize lightning-fast gemini-3.1-flash-lite first, fallback to gemini-4-hydrogen
-        let usedModel = activeModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : activeModel;
-        let resp;
+        let respText = '';
+        let googleError: Error | null = null;
         try {
-          resp = await ai.models.generateContent({
-            model: usedModel,
-            contents: prompt,
-            config: { systemInstruction: sysPrompt },
-          });
-        } catch {
-          usedModel = 'gemini-4-hydrogen';
-          resp = await ai.models.generateContent({
-            model: usedModel,
-            contents: prompt,
-            config: { systemInstruction: sysPrompt },
+          const ai = new GoogleGenAI({ apiKey });
+          let usedModel = activeModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : activeModel;
+          try {
+            const resp = await ai.models.generateContent({
+              model: usedModel,
+              contents: prompt,
+              config: { systemInstruction: sysPrompt },
+            });
+            respText = resp.text || '';
+          } catch {
+            usedModel = 'gemini-4-hydrogen';
+            const resp = await ai.models.generateContent({
+              model: usedModel,
+              contents: prompt,
+              config: { systemInstruction: sysPrompt },
+            });
+            respText = resp.text || '';
+          }
+        } catch (gErr) {
+          googleError = gErr as Error;
+        }
+
+        if (respText) {
+          return res.json({
+            agentId: routedAgent?.id || 'orchestrator-core',
+            agent: routedAgent?.name || 'orchestrator-core',
+            provider: activeProvider,
+            model: activeModel,
+            text: respText,
           });
         }
-        return res.json({
-          agentId: routedAgent?.id || 'orchestrator-core',
-          agent: routedAgent?.name || 'orchestrator-core',
-          provider: activeProvider,
-          model: usedModel,
-          text: resp.text || '',
-        });
+
+        // Automatic Failover: if Gemini failed (e.g. invalid key 'AQ...'), check OpenRouter key!
+        const openrouterKey = getKeyForEnv('OPENROUTER_API_KEY');
+        if (openrouterKey) {
+          try {
+            const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${openrouterKey}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                model: 'deepseek/deepseek-chat',
+                max_tokens: 1024,
+                messages: [
+                  { role: 'system', content: sysPrompt },
+                  { role: 'user', content: prompt },
+                ],
+              }),
+            });
+            const orData = (await orRes.json()) as { choices?: Array<{ message?: { content?: string } }>; error?: { message?: string } };
+            const orReply = orData.choices?.[0]?.message?.content;
+            if (orReply) {
+              const note = apiKey.startsWith('AQ.')
+                ? `\n\n*(Note : Votre clé GEMINI_API_KEY commence par "AQ..." au lieu de "AIzaSy...". Copernic a basculé automatiquement sur votre clé OpenRouter pour vous répondre sans interruption.)*`
+                : '';
+              return res.json({
+                agentId: routedAgent?.id || 'orchestrator-core',
+                agent: routedAgent?.name || 'orchestrator-core',
+                provider: 'openrouter',
+                model: 'deepseek/deepseek-chat',
+                text: `${orReply}${note}`,
+              });
+            }
+          } catch {
+            // continue
+          }
+        }
+
+        if (googleError) {
+          const errMsg = googleError.message || '';
+          if (errMsg.includes('API key not valid') || errMsg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') || apiKey.startsWith('AQ.')) {
+            return res.json({
+              agentId: routedAgent?.id || 'orchestrator-core',
+              agent: routedAgent?.name || 'orchestrator-core',
+              provider: activeProvider,
+              model: activeModel,
+              text: `${userTitle}, votre clé GEMINI_API_KEY actuelle commence par "${apiKey.slice(0, 5)}...". C'est un jeton d'accès temporaire et non une clé API Google AI Studio valide. Une véritable clé Gemini commence par "AIzaSy..." (obtenue gratuitement en 1 clic sur https://aistudio.google.com/apikey). Vos clés OpenAI et Anthropic n'ont plus de crédits disponibles. Veuillez coller votre clé AIzaSy... dans Paramètres > API & Modèles.`,
+            });
+          }
+          throw googleError;
+        }
       }
 
       if (activeProvider === 'anthropic') {
@@ -1050,6 +1108,7 @@ async function startServer() {
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: activeModel,
+          max_tokens: 1024,
           messages: [
             { role: 'system', content: sysPrompt },
             { role: 'user', content: prompt },

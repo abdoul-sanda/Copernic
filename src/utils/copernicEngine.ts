@@ -142,6 +142,8 @@ export const MULTI_API_PROVIDERS: Record<ProviderId, ProviderConfig> = {
     envKey: 'OPENROUTER_API_KEY',
     baseUrl: 'https://openrouter.ai/api/v1',
     models: [
+      'deepseek/deepseek-chat',
+      'meta-llama/llama-3.3-70b-instruct',
       'anthropic/claude-3.7-sonnet',
       'openai/gpt-4o',
       'deepseek/deepseek-r1',
