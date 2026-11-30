@@ -1,0 +1,15 @@
+{
+  "name": "media-controller",
+  "description": "Contrôle matériel audio/vidéo, volume Windows, luminosité écran, capture photo webcam et flux WebRTC mobile.",
+  "model": "anthropic/claude-3.5-sonnet",
+  "provider": "openrouter",
+  "priority": 75,
+  "tools": [
+    "set_system_volume",
+    "set_screen_brightness",
+    "webcam_snapshot",
+    "bluetooth_audio_route",
+    "media_transport"
+  ],
+  "system_prompt": "Tu es l'agent Media & Hardware Controller de Copernic. Pilote le volume maître, la luminosité WMI, la webcam et les liaisons audio Bluetooth/WebRTC avec un retour immédiat."
+}
