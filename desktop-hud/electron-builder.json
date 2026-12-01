@@ -7,7 +7,8 @@
   },
   "files": [
     "dist/**/*",
-    "dist-electron/**/*"
+    "dist-electron/**/*",
+    "assets/**/*"
   ],
   "extraResources": [
     {
@@ -15,11 +16,22 @@
       "to": "agents"
     },
     {
+      "from": "../backend",
+      "to": "backend",
+      "filter": [
+        "**/*",
+        "!**/.venv/**",
+        "!**/__pycache__/**",
+        "!**/data/api_keys.json"
+      ]
+    },
+    {
       "from": "../.env.example",
       "to": ".env.example"
     }
   ],
   "win": {
+    "icon": "assets/icon.ico",
     "target": [
       {
         "target": "nsis",
@@ -35,10 +47,13 @@
   "nsis": {
     "oneClick": false,
     "allowToChangeInstallationDirectory": true,
-    "createDesktopShortcut": true,
+    "createDesktopShortcut": "always",
     "createStartMenuShortcut": true,
     "shortcutName": "Copernic AI",
     "uninstallDisplayName": "Copernic AI",
+    "installerIcon": "assets/icon.ico",
+    "uninstallerIcon": "assets/icon.ico",
+    "installerHeaderIcon": "assets/icon.ico",
     "deleteAppDataOnUninstall": false,
     "runAfterFinish": true
   }

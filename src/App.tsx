@@ -4,32 +4,33 @@ import { CallSessionState, HudNotification, HudWidgets, TelemetryData } from './
 import { TranscriptEntry } from './components/TranscriptDrawer';
 import { QrPairingModal } from './components/QrPairingModal';
 import { OnboardingWizard } from './components/OnboardingWizard';
+import { ThreeModelViewer } from './components/ThreeModelViewer';
+import { TaskManagerModal, CopernicTaskItem } from './components/TaskManagerModal';
+import { MiniCompanionWidget } from './components/MiniCompanionWidget';
 import {
   ControlCenterModal,
   ControlCenterTab,
   CopernicExtensionsState,
 } from './components/ControlCenterModal';
 import {
-  buildPersonalizedSystemPrompt,
   CopernicAgent,
   CopernicPreferences,
   DEFAULT_PREFERENCES,
   detectWakeWord,
-  evaluateTelemetryAlerts,
   ImportedMemoryProfile,
   ImportedVoiceProfile,
   MULTI_API_PROVIDERS,
   normalizeTextForSpeech,
   OrbPaletteMode,
   OrbState,
+  PhoneticEntry,
   ProviderId,
   selectBestMaleVoice,
 } from './utils/copernicEngine';
 import { ClientDeviceTelemetry, collectClientDeviceTelemetry } from './utils/deviceTelemetry';
-import { GoogleGenAI } from '@google/genai';
 
 const PREFS_STORAGE_KEY = 'copernic_user_preferences';
-const VOICE_PRESET_V2_FLAG = 'copernic_voice_preset_v2';
+const VOICE_PRESET_V3_FLAG = 'copernic_voice_preset_v3';
 const LOCAL_BRIDGE_STORAGE_KEY = 'copernic_local_windows_bridge';
 
 const INITIAL_EXTENSIONS: CopernicExtensionsState = {
@@ -103,6 +104,32 @@ export async function safeFetchJson<T>(url: string, init?: RequestInit): Promise
   throw lastError || new Error(`Le serveur API (port 3000) est inaccessible. Relancez start-copernic.bat.`);
 }
 
+function getStoredClientApiKeys(): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    const raw = localStorage.getItem('copernic_api_keys');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string' && v.trim()) {
+            out[k] = v.trim().replace(/^['"]+|['"]+$/g, '');
+          }
+        }
+      }
+    }
+    const singleGemini = (localStorage.getItem('copernic_gemini_key') || '')
+      .trim()
+      .replace(/^['"]+|['"]+$/g, '');
+    if (singleGemini && !out.GEMINI_API_KEY) {
+      out.GEMINI_API_KEY = singleGemini;
+    }
+  } catch {
+    // ignore malformed localStorage
+  }
+  return out;
+}
+
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -133,23 +160,37 @@ export default function App() {
   const [extensions, setExtensions] = useState<CopernicExtensionsState>(INITIAL_EXTENSIONS);
   const [memories, setMemories] = useState<ImportedMemoryProfile[]>([]);
   const [importedVoices, setImportedVoices] = useState<ImportedVoiceProfile[]>([]);
+  const [phoneticEntries, setPhoneticEntries] = useState<PhoneticEntry[]>([]);
 
   const [preferences, setPreferences] = useState<CopernicPreferences>(() => {
     try {
       const saved = localStorage.getItem(PREFS_STORAGE_KEY);
       const parsed = saved ? { ...DEFAULT_PREFERENCES, ...JSON.parse(saved) } : { ...DEFAULT_PREFERENCES };
-      if (!localStorage.getItem(VOICE_PRESET_V2_FLAG)) {
+      if (!parsed.accentMode) {
+        parsed.accentMode = 'english';
+      }
+      if (!localStorage.getItem(VOICE_PRESET_V3_FLAG)) {
         const migrated: CopernicPreferences = {
           ...parsed,
-          prebuiltVoice: 'Charon',
-          voiceRate: 0.90,
-          voicePitch: 0.85,
+          wakeGreeting: '',
+          prebuiltVoice: parsed.prebuiltVoice || 'Charon',
+          accentMode: parsed.accentMode || 'english',
+          voiceRate: parsed.voiceRate ?? 0.90,
+          voicePitch: parsed.voicePitch ?? 0.85,
+          voiceEnabled: parsed.voiceEnabled ?? true,
+          voiceMode: parsed.voiceMode ?? 'always_audio',
+          showTelemetry: parsed.showTelemetry ?? true,
         };
         localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(migrated));
-        localStorage.setItem(VOICE_PRESET_V2_FLAG, '1');
+        localStorage.setItem(VOICE_PRESET_V3_FLAG, '1');
         return migrated;
       }
-      return parsed;
+      return {
+        ...parsed,
+        voiceEnabled: parsed.voiceEnabled ?? true,
+        voiceMode: parsed.voiceMode ?? 'always_audio',
+        showTelemetry: parsed.showTelemetry ?? true,
+      };
     } catch {
       // ignore malformed storage
     }
@@ -190,6 +231,12 @@ export default function App() {
 
   const [controlCenterOpen, setControlCenterOpen] = useState(false);
   const [controlTab, setControlTab] = useState<ControlCenterTab>('general');
+  const [tasks, setTasks] = useState<CopernicTaskItem[]>([]);
+  const [taskManagerOpen, setTaskManagerOpen] = useState(false);
+  const [threeModelOpen, setThreeModelOpen] = useState(false);
+  const [threeModelQuery, setThreeModelQuery] = useState('');
+  const [miniCompanionOpen, setMiniCompanionOpen] = useState(false);
+  const activeTaskIdRef = useRef<string | null>(null);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
@@ -202,8 +249,8 @@ export default function App() {
   const [micStatusLabel, setMicStatusLabel] = useState<string>('');
   const activeTtsAudioRef = useRef<HTMLAudioElement | null>(null);
   const ttsAmpTimerRef = useRef<number>(0);
-  const criticalStreakRef = useRef<number>(0);
-  const lastCriticalSpokenAtRef = useRef<number>(0);
+  const activeRequestAbortRef = useRef<AbortController | null>(null);
+  const cloudTtsDisabledUntilRef = useRef<number>(0);
 
   useEffect(() => {
     isBusyRef.current = isBusy;
@@ -297,11 +344,45 @@ export default function App() {
         if (res.ok && Array.isArray(res.data.voices)) setImportedVoices(res.data.voices);
       })
       .catch(() => {});
+
+    safeFetchJson<{ entries?: PhoneticEntry[] }>('/api/phonetics')
+      .then((res) => {
+        if (res.ok && Array.isArray(res.data.entries)) setPhoneticEntries(res.data.entries);
+      })
+      .catch(() => {});
+
+    safeFetchJson<{
+      providers?: Array<{ id: ProviderId; configured: boolean; keyWarning?: string | null }>;
+    }>('/api/providers')
+      .then((res) => {
+        if (!res.ok || !Array.isArray(res.data.providers)) return;
+        const googleInfo = res.data.providers.find((p) => p.id === 'google');
+        const googleReady = Boolean(googleInfo?.configured && !googleInfo?.keyWarning);
+        if (!googleReady) {
+          cloudTtsDisabledUntilRef.current = Date.now() + 60000;
+          const activeAlt = res.data.providers.find(
+            (p) => p.id !== 'google' && p.configured && !p.keyWarning,
+          );
+          if (activeAlt && MULTI_API_PROVIDERS[activeAlt.id]) {
+            setActiveProvider(activeAlt.id);
+            setActiveModel(MULTI_API_PROVIDERS[activeAlt.id].models[0]);
+          }
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const pushNotification = useCallback((title: string, detail: string) => {
     const time = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
     setNotifications((prev) => [{ id: `${Date.now()}`, time, title, detail }, ...prev].slice(0, 12));
+  }, []);
+
+  const dismissNotification = useCallback((id: string) => {
+    setNotifications((prev) => prev.filter((n) => n.id !== id));
+  }, []);
+
+  const clearNotifications = useCallback(() => {
+    setNotifications([]);
   }, []);
 
   const stopActivePlayback = useCallback(() => {
@@ -332,19 +413,25 @@ export default function App() {
       }
       try {
         window.speechSynthesis.cancel();
-        const normalizedText = normalizeTextForSpeech(text, targetLang);
+        const accentMode = preferences.accentMode || 'english';
+        const voices = window.speechSynthesis.getVoices();
+        let selectedVoice: SpeechSynthesisVoice | undefined;
+        if (targetLang === preferences.language && preferences.voiceName) {
+          selectedVoice = voices.find((v) => v.name === preferences.voiceName);
+        } else {
+          selectedVoice = selectBestMaleVoice(voices, targetLang, accentMode);
+        }
+        const voiceIsEnglish = Boolean(selectedVoice?.lang?.toLowerCase().startsWith('en'));
+        const customPhonetics = phoneticEntries.filter((x) => x.category === 'custom');
+        const normalizedText = normalizeTextForSpeech(text, targetLang, {
+          forEnglishVoiceReadingFrench: voiceIsEnglish && targetLang.toLowerCase().startsWith('fr'),
+          customEntries: customPhonetics,
+        });
         const utter = new SpeechSynthesisUtterance(normalizedText || text);
-        utter.lang = targetLang;
+        utter.lang = voiceIsEnglish && selectedVoice ? selectedVoice.lang : targetLang;
         utter.rate = rateOverride ?? preferences.voiceRate;
         utter.pitch = pitchOverride ?? preferences.voicePitch;
-        const voices = window.speechSynthesis.getVoices();
-        if (targetLang === preferences.language && preferences.voiceName) {
-          const match = voices.find((v) => v.name === preferences.voiceName);
-          if (match) utter.voice = match;
-        } else {
-          const maleMatch = selectBestMaleVoice(voices, targetLang);
-          if (maleMatch) utter.voice = maleMatch;
-        }
+        if (selectedVoice) utter.voice = selectedVoice;
         let ampTimer = 0;
         let finished = false;
         utter.onstart = () => {
@@ -375,7 +462,7 @@ export default function App() {
         onDone?.();
       }
     },
-    [preferences.language, preferences.voiceName, preferences.voicePitch, preferences.voiceRate],
+    [phoneticEntries, preferences.accentMode, preferences.language, preferences.voiceName, preferences.voicePitch, preferences.voiceRate],
   );
 
   const speakResponse = useCallback(
@@ -384,24 +471,55 @@ export default function App() {
       options?: {
         langOverride?: string;
         nextOrbState?: OrbState;
+        forceSpeak?: boolean;
         onDone?: () => void;
       },
     ) => {
       stopActivePlayback();
-      isCopernicSpeakingRef.current = true;
       const targetNextState =
         options?.nextOrbState ??
         (micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle');
+
+      if (!options?.forceSpeak && (!preferences.voiceEnabled || preferences.voiceMode === 'text_only')) {
+        isCopernicSpeakingRef.current = false;
+        setAudioLevel(0);
+        setOrbState(targetNextState);
+        options?.onDone?.();
+        return;
+      }
+
+      isCopernicSpeakingRef.current = true;
       const targetLang = options?.langOverride || preferences.language;
+      const accentMode = preferences.accentMode || 'english';
       const activeImportedVoice = importedVoices.find((v) => v.id === preferences.importedVoiceId);
-      const normalizedText = normalizeTextForSpeech(text, targetLang) || text;
+      const clientApiKeys = getStoredClientApiKeys();
+      const useNeuralAccentText = accentMode === 'english' && targetLang.toLowerCase().startsWith('fr');
+      const customPhonetics = phoneticEntries.filter((x) => x.category === 'custom');
+      const neuralText = normalizeTextForSpeech(text, targetLang, {
+        forNeuralEnglishAccent: useNeuralAccentText,
+        customEntries: customPhonetics,
+      }) || text;
 
       const finishSpeaking = () => {
         isCopernicSpeakingRef.current = false;
         options?.onDone?.();
       };
 
-      // Synthesize with calm, unhurried male Gemini 3.8 Neural TTS by default (or imported voice profile)
+      const hasLocalGeminiKey = Boolean(clientApiKeys.GEMINI_API_KEY && !clientApiKeys.GEMINI_API_KEY.startsWith('AQ.'));
+      if (!hasLocalGeminiKey && cloudTtsDisabledUntilRef.current > Date.now()) {
+        setOrbState('speaking');
+        speakWithBrowserFallback(
+          text,
+          targetLang,
+          targetNextState,
+          activeImportedVoice?.suggestedPitch,
+          activeImportedVoice?.suggestedRate,
+          finishSpeaking,
+        );
+        return;
+      }
+
+      // Synthesize with calm, unhurried male Gemini 3.8 Neural TTS (with fast 3.5s fallback to local voice)
       try {
         setOrbState('speaking');
         const res = await safeFetchJson<{
@@ -409,16 +527,23 @@ export default function App() {
           audioBase64?: string;
           mimeType?: string;
           fallback?: boolean;
+          noKey?: boolean;
         }>('/api/tts', {
           method: 'POST',
+          signal: AbortSignal.timeout(3500),
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            text: normalizedText,
+            text: neuralText,
             voiceId: activeImportedVoice?.id || undefined,
             prebuiltVoice: activeImportedVoice?.prebuiltMatch || preferences.prebuiltVoice || 'Charon',
             lang: targetLang,
+            accentMode,
+            clientApiKeys,
           }),
         });
+        if (res.data?.noKey) {
+          cloudTtsDisabledUntilRef.current = Date.now() + 60000;
+        }
         if (res.ok && res.data.ok && res.data.audioBase64) {
           const audio = new Audio(
             `data:${res.data.mimeType || 'audio/wav'};base64,${res.data.audioBase64}`,
@@ -444,11 +569,11 @@ export default function App() {
           return;
         }
       } catch {
-        // Fall back cleanly to tuned browser speech synthesis with phonetic lexicon
+        // Fall back cleanly to tuned browser speech synthesis with phonetic database
       }
 
       speakWithBrowserFallback(
-        normalizedText,
+        text,
         targetLang,
         targetNextState,
         activeImportedVoice?.suggestedPitch,
@@ -459,152 +584,340 @@ export default function App() {
     [
       callState,
       importedVoices,
+      phoneticEntries,
+      preferences.accentMode,
       preferences.importedVoiceId,
       preferences.language,
       preferences.prebuiltVoice,
+      preferences.voiceEnabled,
+      preferences.voiceMode,
       preferences.voiceRate,
       speakWithBrowserFallback,
       stopActivePlayback,
     ],
   );
 
+  const handleAbortPrompt = useCallback(() => {
+    activeRequestAbortRef.current?.abort();
+    activeRequestAbortRef.current = null;
+    isBusyRef.current = false;
+    setIsBusy(false);
+    if (activeTaskIdRef.current) {
+      setTasks((prev) =>
+        prev.map((t) => (t.id === activeTaskIdRef.current ? { ...t, status: 'aborted' } : t)),
+      );
+      activeTaskIdRef.current = null;
+    }
+    setOrbState(micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle');
+  }, [callState]);
+
   const handleSendPrompt = useCallback(
     async (promptText: string) => {
+      activeRequestAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeRequestAbortRef.current = controller;
+      const safetyTimeout = window.setTimeout(() => controller.abort(), 25000);
+
       const ts = new Date().toLocaleTimeString(preferences.language, {
         hour: '2-digit',
         minute: '2-digit',
         second: '2-digit',
       });
+      const replyId = `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const historyPayload = transcript
+        .filter((t) => (t.role === 'user' || t.role === 'copernic') && t.text.trim())
+        .slice(-8)
+        .map((t) => ({ role: t.role === 'user' ? 'user' : 'assistant', text: t.text }));
+
+      const taskId = `task-${Date.now()}`;
+      activeTaskIdRef.current = taskId;
+      setTasks((prev) => [
+        {
+          id: taskId,
+          title: promptText,
+          status: 'running',
+          timestamp: ts,
+          agent: displayedAgentName,
+        },
+        ...prev,
+      ]);
+
+      const lower = promptText.toLowerCase();
+      if (
+        lower.includes('montre') ||
+        lower.includes('modélise') ||
+        lower.includes('ressemble') ||
+        lower.includes('représente') ||
+        lower.includes('moteur') ||
+        lower.includes('terre') ||
+        lower.includes('adn') ||
+        lower.includes('atome') ||
+        lower.includes('planète') ||
+        lower.includes('globe') ||
+        lower.includes('soleil') ||
+        lower.includes('vaisseau') ||
+        lower.includes('cœur') ||
+        lower.includes('cellule') ||
+        lower.includes('3d')
+      ) {
+        setThreeModelQuery(promptText);
+        setThreeModelOpen(true);
+      }
+
       setDrawerOpen(true);
+      isBusyRef.current = true;
       setIsBusy(true);
       setOrbState('thinking');
       setTranscript((prev) => [
         ...prev,
         { id: `u-${Date.now()}`, role: 'user', text: promptText, timestamp: ts },
+        {
+          id: replyId,
+          role: 'copernic',
+          agent: displayedAgentName,
+          text: '',
+          streaming: true,
+          timestamp: ts,
+        },
       ]);
 
-      try {
-        const clientApiKey = (localStorage.getItem('copernic_gemini_key') || '').trim();
-        const { ok, data } = await safeFetchJson<{
+      const clientApiKeys = getStoredClientApiKeys();
+      const clientApiKey = clientApiKeys.GEMINI_API_KEY || '';
+      const payload = JSON.stringify({
+        prompt: promptText,
+        provider: activeProvider,
+        model: activeModel,
+        lockedAgentId,
+        preferences,
+        memories,
+        skills: extensions.skills,
+        mcps: extensions.mcpServers,
+        history: historyPayload,
+        clientApiKey: clientApiKey || undefined,
+        clientApiKeys,
+      });
+
+      const finishWithReply = (
+        replyText: string,
+        meta?: {
           agent?: string;
           provider?: string;
           model?: string;
-          text?: string;
-          error?: string;
           cliLogs?: string[];
-        }>('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            prompt: promptText,
-            provider: activeProvider,
-            model: activeModel,
-            lockedAgentId,
-            preferences,
-            memories,
-            skills: extensions.skills,
-            mcps: extensions.mcpServers,
-            clientApiKey: clientApiKey || undefined,
-          }),
-        });
-
-        if (data.agent) {
-          setActiveSessionAgentName(data.agent);
+          sources?: Array<{ title: string; url: string }>;
+          speak?: boolean;
+        },
+      ) => {
+        isBusyRef.current = false;
+        setIsBusy(false);
+        if (activeTaskIdRef.current) {
+          setTasks((prev) =>
+            prev.map((t) => (t.id === activeTaskIdRef.current ? { ...t, status: 'completed' } : t)),
+          );
+          activeTaskIdRef.current = null;
         }
+        if (meta?.agent) setActiveSessionAgentName(meta.agent);
+        setTranscript((prev) =>
+          prev.map((entry) =>
+            entry.id === replyId
+              ? {
+                  ...entry,
+                  agent: meta?.agent ?? entry.agent,
+                  provider:
+                    meta?.provider && meta?.model
+                      ? `${meta.provider} · ${meta.model}`
+                      : meta?.provider || entry.provider,
+                  text: replyText,
+                  cliLogs: meta?.cliLogs ?? entry.cliLogs,
+                  sources: meta?.sources ?? entry.sources,
+                  streaming: false,
+                  timestamp: new Date().toLocaleTimeString(preferences.language, {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  }),
+                }
+              : entry,
+          ),
+        );
 
-        const replyText = data.text || data.error || 'Réponse vide.';
-        setTranscript((prev) => [
-          ...prev,
-          {
-            id: `c-${Date.now()}`,
-            role: 'copernic',
-            agent: data.agent,
-            provider: data.provider && data.model ? `${data.provider} · ${data.model}` : undefined,
-            text: replyText,
-            cliLogs: data.cliLogs,
-            timestamp: new Date().toLocaleTimeString(preferences.language, {
-              hour: '2-digit',
-              minute: '2-digit',
-              second: '2-digit',
-            }),
-          },
-        ]);
-        if (ok && data.text) {
+        const nextState = micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle';
+        if (meta?.speak !== false && replyText.trim()) {
           speakResponse(replyText, {
-            nextOrbState: micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle',
+            nextOrbState: nextState,
             onDone: () => {
               if (micDesiredRef.current) setMicStatusLabel('Parlez maintenant...');
             },
           });
         } else {
-          setOrbState(micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle');
+          setOrbState(nextState);
         }
-      } catch {
-        const clientKey = (localStorage.getItem('copernic_gemini_key') || '').trim();
-        let fallbackHandled = false;
+      };
 
-        if (clientKey) {
-          try {
-            const ai = new GoogleGenAI({ apiKey: clientKey });
-            const sys = buildPersonalizedSystemPrompt(
-              'Tu es Copernic, intelligence artificielle personnelle locale pour Windows.',
-              preferences,
-              memories,
-              extensions.skills,
-              extensions.mcpServers,
-              [],
-            );
-            const geminiRes = await ai.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
-              contents: promptText,
-              config: { systemInstruction: sys },
-            });
-            const textReply = (geminiRes.text || '').trim();
-            if (textReply) {
-              fallbackHandled = true;
-              setTranscript((prev) => [
-                ...prev,
-                {
-                  id: `c-${Date.now()}`,
-                  role: 'copernic',
-                  agent: 'orchestrator-core',
-                  provider: 'Google Gemini · client direct',
-                  text: textReply,
-                  timestamp: ts,
-                },
-              ]);
-              speakResponse(textReply, {
-                nextOrbState: micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle',
-                onDone: () => {
-                  if (micDesiredRef.current) setMicStatusLabel('Parlez maintenant...');
-                },
+      try {
+        // 1. Live SSE token-by-token streaming path (/api/chat/stream)
+        try {
+          let streamRes: Response | null = null;
+          for (const candidateUrl of getApiCandidates('/api/chat/stream')) {
+            try {
+              const attempt = await fetch(candidateUrl, {
+                method: 'POST',
+                signal: controller.signal,
+                headers: { 'Content-Type': 'application/json' },
+                body: payload,
               });
+              const ct = attempt.headers.get('content-type') || '';
+              if (attempt.ok && ct.includes('text/event-stream') && attempt.body) {
+                streamRes = attempt;
+                break;
+              }
+            } catch {
+              if (controller.signal.aborted) break;
             }
-          } catch {
-            // direct client call didn't succeed
           }
+
+          if (streamRes?.body) {
+            const reader = streamRes.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let accumulated = '';
+            let finalMeta: {
+              agent?: string;
+              provider?: string;
+              model?: string;
+              cliLogs?: string[];
+              sources?: Array<{ title: string; url: string }>;
+              simulated?: boolean;
+            } = {};
+
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const blocks = buffer.split('\n\n');
+              buffer = blocks.pop() || '';
+
+              for (const block of blocks) {
+                const lines = block.split('\n');
+                let eventName = 'message';
+                let dataStr = '';
+                for (const line of lines) {
+                  if (line.startsWith('event:')) eventName = line.slice(6).trim();
+                  if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+                }
+                if (!dataStr) continue;
+                try {
+                  const parsed = JSON.parse(dataStr) as {
+                    agent?: string;
+                    provider?: string;
+                    model?: string;
+                    sources?: Array<{ title: string; url: string }>;
+                    cliLogs?: string[];
+                    text?: string;
+                    fullText?: string;
+                    simulated?: boolean;
+                    error?: string;
+                  };
+                  if (eventName === 'meta') {
+                    finalMeta = { ...finalMeta, ...parsed };
+                    if (parsed.agent) setActiveSessionAgentName(parsed.agent);
+                    setTranscript((prev) =>
+                      prev.map((entry) =>
+                        entry.id === replyId
+                          ? {
+                              ...entry,
+                              agent: parsed.agent || entry.agent,
+                              provider:
+                                parsed.provider && parsed.model
+                                  ? `${parsed.provider} · ${parsed.model}`
+                                  : entry.provider,
+                              sources: parsed.sources || entry.sources,
+                              cliLogs: parsed.cliLogs || entry.cliLogs,
+                            }
+                          : entry,
+                      ),
+                    );
+                  } else if (eventName === 'delta' && parsed.text) {
+                    accumulated += parsed.text;
+                    setTranscript((prev) =>
+                      prev.map((entry) =>
+                        entry.id === replyId ? { ...entry, text: accumulated } : entry,
+                      ),
+                    );
+                  } else if (eventName === 'done') {
+                    finalMeta = { ...finalMeta, ...parsed };
+                    if (parsed.fullText) accumulated = parsed.fullText;
+                  } else if (eventName === 'error' && parsed.error) {
+                    accumulated = accumulated || `Erreur : ${parsed.error}`;
+                  }
+                } catch {
+                  // ignore partial SSE event
+                }
+              }
+            }
+
+            finishWithReply(accumulated.trim() || 'Réponse vide.', {
+              ...finalMeta,
+              speak: Boolean(accumulated.trim()),
+            });
+            return;
+          }
+        } catch {
+          if (controller.signal.aborted) {
+            finishWithReply('Réponse interrompue.', { speak: false });
+            return;
+          }
+          // Fall through to non-streaming /api/chat
         }
 
-        if (!fallbackHandled) {
+        if (controller.signal.aborted) {
+          finishWithReply('Délai dépassé ou requête interrompue. Réessayez.', { speak: false });
+          return;
+        }
+
+        // 2. Fallback to standard JSON endpoint (/api/chat)
+        try {
+          const { ok, data } = await safeFetchJson<{
+            agent?: string;
+            provider?: string;
+            model?: string;
+            text?: string;
+            error?: string;
+            cliLogs?: string[];
+            sources?: Array<{ title: string; url: string }>;
+          }>('/api/chat', {
+            method: 'POST',
+            signal: controller.signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: payload,
+          });
+
+          const replyText = data.text || data.error || 'Réponse vide.';
+          finishWithReply(replyText, {
+            agent: data.agent,
+            provider: data.provider,
+            model: data.model,
+            cliLogs: data.cliLogs,
+            sources: data.sources,
+            speak: Boolean(ok && data.text),
+          });
+        } catch {
           const userTitle = preferences.userTitle || 'Patron';
-          const friendlyGuidance = `${userTitle}, je suis bien en ligne et je reçois vos messages ! Pour me permettre de formuler des réponses intelligentes et exécuter vos ordres Windows, configurez votre clé Gemini dans les Paramètres (roue crantée ⚙️ > API & Modèles) ou collez-la dans le fichier .env.`;
-          setTranscript((prev) => [
-            ...prev,
-            {
-              id: `c-${Date.now()}`,
-              role: 'copernic',
-              agent: 'orchestrator-core',
-              provider: 'Copernic Assistant',
-              text: friendlyGuidance,
-              timestamp: ts,
-            },
-          ]);
-          speakResponse(friendlyGuidance, {
-            nextOrbState: micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle',
+          const friendlyGuidance = controller.signal.aborted
+            ? `${userTitle}, la requête a été interrompue. Vous pouvez renvoyer votre message.`
+            : `${userTitle}, le serveur API Copernic (port 3000) est momentanément inaccessible. Vérifiez que l'application est lancée et configurez une clé API valide dans les Paramètres (roue crantée > API & Modèles).`;
+          finishWithReply(friendlyGuidance, {
+            agent: 'orchestrator-core',
+            provider: 'Copernic Assistant',
+            speak: !controller.signal.aborted,
           });
         }
-        setOrbState(micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle');
       } finally {
+        window.clearTimeout(safetyTimeout);
+        if (activeRequestAbortRef.current === controller) {
+          activeRequestAbortRef.current = null;
+        }
+        isBusyRef.current = false;
         setIsBusy(false);
       }
     },
@@ -612,12 +925,14 @@ export default function App() {
       activeModel,
       activeProvider,
       callState,
+      displayedAgentName,
       extensions.mcpServers,
       extensions.skills,
       lockedAgentId,
       memories,
       preferences,
       speakResponse,
+      transcript,
     ],
   );
 
@@ -708,21 +1023,14 @@ export default function App() {
   }, [handleSendPrompt, preferences.language, preferences.wakeWordEnabled, pushNotification]);
 
   const startMicCapture = useCallback(async () => {
-    const greeting = (preferences.wakeGreeting || 'Welcome Sir').trim();
+    stopActivePlayback();
+    isCopernicSpeakingRef.current = false;
     micDesiredRef.current = true;
     setMicActive(true);
     setDrawerOpen(true);
-    setMicStatusLabel('Salutation...');
-    pushNotification('Microphone activé', `Salutation initiale : "${greeting}" (${displayedAgentName})`);
-
-    // Speak "Welcome Sir" in English first while pausing VAD capture so Copernic doesn't hear itself
-    speakResponse(greeting, {
-      langOverride: 'en-US',
-      nextOrbState: 'listening',
-      onDone: () => {
-        if (micDesiredRef.current) setMicStatusLabel('Parlez maintenant...');
-      },
-    });
+    setOrbState('listening');
+    setMicStatusLabel('Parlez maintenant...');
+    pushNotification('Microphone activé', `Écoute vocale active (${displayedAgentName}).`);
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -809,6 +1117,7 @@ export default function App() {
                   base64Data,
                   mimeType: blob.type || 'audio/webm',
                   lang: preferences.language,
+                  clientApiKeys: getStoredClientApiKeys(),
                 }),
               },
             );
@@ -863,6 +1172,9 @@ export default function App() {
             if (ev.data.size > 0) chunks.push(ev.data);
           };
           rec.onstop = () => {
+            if (activeRecorderRef.current === rec) {
+              activeRecorderRef.current = null;
+            }
             const shouldTranscribe = !discardCurrentSegment && speakingDetected && chunks.length > 0;
             const blob = shouldTranscribe ? new Blob(chunks, { type: rec.mimeType || 'audio/webm' }) : null;
             chunks = [];
@@ -982,11 +1294,10 @@ export default function App() {
     handleSendPrompt,
     localWindowsBridge,
     preferences.language,
-    preferences.wakeGreeting,
     preferences.wakeWordEnabled,
     pushNotification,
-    speakResponse,
     startBrowserSpeechFallback,
+    stopActivePlayback,
   ]);
 
   // Global Windows Electron shortcut Ctrl+Space -> toggle microphone
@@ -1008,25 +1319,7 @@ export default function App() {
     });
   }, [startMicCapture, stopMicCapture]);
 
-  // Proactive watchdog: only speaks/alerts on genuinely critical sustained metrics (CPU >= 90%, RAM >= 92%, etc.)
-  useEffect(() => {
-    if (!telemetry && !clientTelemetry) return;
-    const alerts = evaluateTelemetryAlerts(telemetry, clientTelemetry?.battery ?? null);
-    if (alerts.length === 0) {
-      criticalStreakRef.current = 0;
-      return;
-    }
-    criticalStreakRef.current += 1;
-    const now = Date.now();
-    if (criticalStreakRef.current >= 2 && now - lastCriticalSpokenAtRef.current > 5 * 60 * 1000) {
-      lastCriticalSpokenAtRef.current = now;
-      const summary = alerts.join(', ');
-      pushNotification('Alerte matérielle critique', summary);
-      if (orbState === 'idle' && !isBusy) {
-        speakResponse(`${preferences.userTitle}, attention : ${summary}.`);
-      }
-    }
-  }, [clientTelemetry, isBusy, orbState, preferences.userTitle, pushNotification, speakResponse, telemetry]);
+  // Aucune alerte matérielle proactive : Copernic ne répond sur le CPU/composants que lorsqu'on lui demande.
 
   useEffect(() => {
     return () => {
@@ -1075,6 +1368,36 @@ export default function App() {
       setMemories(res.data.memories);
     }
   };
+
+  const handleClearConversationHistory = async () => {
+    try {
+      await safeFetchJson('/api/memory/history', { method: 'DELETE' });
+    } catch {
+      // ignore if offline
+    }
+    setTranscript([]);
+    pushNotification('Mémoire récente effacée', 'L’historique de conversation récent a été réinitialisé.');
+  };
+
+  const handleToggleVoice = useCallback(() => {
+    const nextEnabled = !preferences.voiceEnabled;
+    if (!nextEnabled) {
+      stopActivePlayback();
+      isCopernicSpeakingRef.current = false;
+      setAudioLevel(0);
+      setOrbState(micDesiredRef.current ? 'listening' : callState === 'active' ? 'call' : 'idle');
+      updatePreferences({ voiceEnabled: false, voiceMode: 'text_only' });
+      pushNotification('Voix coupée', 'Copernic répondra désormais uniquement par écrit.');
+    } else {
+      updatePreferences({ voiceEnabled: true, voiceMode: 'always_audio' });
+      pushNotification('Voix activée', 'Copernic répondra automatiquement en audio.');
+    }
+  }, [callState, preferences.voiceEnabled, pushNotification, stopActivePlayback, updatePreferences]);
+
+  const handleToggleTelemetry = useCallback(() => {
+    const nextVisible = !(preferences.showTelemetry ?? true);
+    updatePreferences({ showTelemetry: nextVisible });
+  }, [preferences.showTelemetry, updatePreferences]);
 
   const handleImportVoiceFile = async (file: File, customName?: string) => {
     const base64Data = await fileToBase64(file);
@@ -1185,11 +1508,17 @@ export default function App() {
         micActive={micActive}
         micStatusLabel={micStatusLabel}
         onToggleMic={() => (micActive ? stopMicCapture() : startMicCapture())}
+        voiceEnabled={preferences.voiceEnabled ?? true}
+        onToggleVoice={handleToggleVoice}
+        showTelemetry={preferences.showTelemetry ?? true}
+        onToggleTelemetry={handleToggleTelemetry}
         mobileTransport={mobileTransport}
         callState={callState}
         onAnswerCall={answerCall}
         onEndCall={endCall}
         notifications={notifications}
+        onDismissNotification={dismissNotification}
+        onClearNotifications={clearNotifications}
         onOpenSettings={() => {
           setControlTab('general');
           setControlCenterOpen(true);
@@ -1198,8 +1527,40 @@ export default function App() {
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((v) => !v)}
         onSendPrompt={handleSendPrompt}
+        onAbortPrompt={handleAbortPrompt}
+        onSpeakMessage={(text) => speakResponse(text, { forceSpeak: true })}
         isBusy={isBusy}
+        onOpenTaskManager={() => setTaskManagerOpen(true)}
+        onToggleMiniCompanion={() => setMiniCompanionOpen((v) => !v)}
       />
+
+      <ThreeModelViewer
+        isOpen={threeModelOpen}
+        onClose={() => setThreeModelOpen(false)}
+        modelQuery={threeModelQuery}
+        onRunPrompt={handleSendPrompt}
+      />
+
+      <TaskManagerModal
+        isOpen={taskManagerOpen}
+        onClose={() => setTaskManagerOpen(false)}
+        tasks={tasks}
+        onAbortTask={(id) => {
+          if (id === activeTaskIdRef.current) handleAbortPrompt();
+          setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status: 'aborted' } : t)));
+        }}
+        onClearTasks={() => setTasks([])}
+      />
+
+      {miniCompanionOpen && (
+        <MiniCompanionWidget
+          orbState={orbState}
+          micActive={micActive}
+          onToggleMic={() => (micActive ? stopMicCapture() : startMicCapture())}
+          onExpand={() => setMiniCompanionOpen(false)}
+          onHide={() => setMiniCompanionOpen(false)}
+        />
+      )}
 
       {/* QR Pairing Modal (accessible solely from Paramètres > Téléphone & QR) */}
       <QrPairingModal
@@ -1241,6 +1602,7 @@ export default function App() {
             preferences.language.startsWith('en')
               ? `Hello ${preferences.userTitle}, Copernic voice synthesis is ready with your configured voice.`
               : `Bonjour ${preferences.userTitle}, Copernic répond maintenant avec la voix configurée.`,
+            { forceSpeak: true },
           )
         }
         importedVoices={importedVoices}
@@ -1268,6 +1630,7 @@ export default function App() {
         memories={memories}
         onImportMemory={handleImportMemory}
         onDeleteMemory={handleDeleteMemory}
+        onClearConversationHistory={handleClearConversationHistory}
         telemetry={telemetry}
         mobileTransport={mobileTransport}
         onChangeMobileTransport={(mode) => {
@@ -1294,6 +1657,18 @@ export default function App() {
         onOpenOnboarding={() => setOnboardingOpen(true)}
         onOpenQrModal={() => setQrOpen(true)}
         onRunPrompt={handleSendPrompt}
+        activeProvider={activeProvider}
+        onSelectProvider={(prov) => {
+          setActiveProvider(prov);
+          setActiveModel(MULTI_API_PROVIDERS[prov].models[0]);
+          pushNotification('Fournisseur actif', `${MULTI_API_PROVIDERS[prov].label} (${MULTI_API_PROVIDERS[prov].models[0]})`);
+        }}
+        phoneticEntries={phoneticEntries}
+        onPhoneticsUpdated={setPhoneticEntries}
+        onKeysUpdated={() => {
+          cloudTtsDisabledUntilRef.current = 0;
+        }}
+        onSpeakPreview={(text) => speakResponse(text, { forceSpeak: true })}
       />
     </div>
   );

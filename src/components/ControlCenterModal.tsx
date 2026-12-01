@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Bluetooth,
+  BookOpen,
   Bot,
   BrainCircuit,
   Camera,
@@ -17,6 +18,7 @@ import {
   Plus,
   QrCode,
   Radio,
+  Search,
   ShieldCheck,
   Sliders,
   Smartphone,
@@ -44,6 +46,7 @@ import {
   MULTI_API_PROVIDERS,
   OrbPaletteMode,
   OrbState,
+  PhoneticEntry,
   ProviderId,
 } from '../utils/copernicEngine';
 import { CallSessionState, TelemetryData } from './HudWidgets';
@@ -89,6 +92,7 @@ interface ControlCenterModalProps {
   memories: ImportedMemoryProfile[];
   onImportMemory: (sourceName: string, content: string) => Promise<void>;
   onDeleteMemory: (id: string) => Promise<void>;
+  onClearConversationHistory?: () => Promise<void>;
   telemetry: TelemetryData | null;
   mobileTransport: 'wifi' | 'bluetooth' | 'disconnected';
   onChangeMobileTransport: (mode: 'wifi' | 'bluetooth' | 'disconnected') => void;
@@ -103,13 +107,22 @@ interface ControlCenterModalProps {
   onOpenOnboarding: () => void;
   onOpenQrModal: () => void;
   onRunPrompt: (prompt: string) => void;
+  activeProvider?: ProviderId;
+  onSelectProvider?: (provider: ProviderId) => void;
+  phoneticEntries?: PhoneticEntry[];
+  onPhoneticsUpdated?: (entries: PhoneticEntry[]) => void;
+  onKeysUpdated?: () => void;
+  onSpeakPreview?: (text: string) => void;
 }
 
 function getModalCandidateUrls(path: string): string[] {
   const clean = path.startsWith('/') ? path : `/${path}`;
   if (typeof window !== 'undefined') {
     const loc = window.location;
-    if (loc.protocol === 'file:' || loc.port !== '3000') {
+    if (loc.protocol === 'https:') {
+      return [clean];
+    }
+    if (loc.protocol === 'file:' || loc.port === '5173') {
       return [`http://127.0.0.1:3000${clean}`, clean, `http://localhost:3000${clean}`];
     }
   }
@@ -159,6 +172,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   memories,
   onImportMemory,
   onDeleteMemory,
+  onClearConversationHistory,
   telemetry,
   mobileTransport,
   onChangeMobileTransport,
@@ -172,6 +186,12 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   onOpenOnboarding,
   onOpenQrModal,
   onRunPrompt,
+  activeProvider = 'google',
+  onSelectProvider,
+  phoneticEntries = [],
+  onPhoneticsUpdated,
+  onKeysUpdated,
+  onSpeakPreview,
 }) => {
   const [keys, setKeys] = useState<Record<string, string>>(() => {
     try {
@@ -186,6 +206,8 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
     return {};
   });
   const [providerStatus, setProviderStatus] = useState<Record<string, boolean>>({});
+  const [providerMasked, setProviderMasked] = useState<Record<string, string>>({});
+  const [providerWarnings, setProviderWarnings] = useState<Record<string, string>>({});
   const [testResults, setTestResults] = useState<Record<string, string>>({});
   const [opencodeUrl, setOpencodeUrl] = useState(MULTI_API_PROVIDERS.opencode.baseUrl);
   const [opencodeTask, setOpencodeTask] = useState('');
@@ -217,20 +239,39 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
   const [memoryFeedback, setMemoryFeedback] = useState('');
 
   const [newAutoName, setNewAutoName] = useState('');
-  const [newAutoTriggerType, setNewAutoTriggerType] = useState<'cpu_threshold' | 'schedule' | 'manual'>('cpu_threshold');
-  const [newAutoTriggerValue, setNewAutoTriggerValue] = useState('85');
+  const [newAutoTriggerType, setNewAutoTriggerType] = useState<'cpu_threshold' | 'schedule' | 'manual'>('manual');
+  const [newAutoTriggerValue, setNewAutoTriggerValue] = useState('08:30');
   const [newAutoActionType, setNewAutoActionType] = useState<'notify' | 'command' | 'log'>('notify');
   const [newAutoActionPayload, setNewAutoActionPayload] = useState('');
 
+  // Phonetic Lexicon & Diction Database state
+  const [phoneticSearch, setPhoneticSearch] = useState('');
+  const [phoneticWord, setPhoneticWord] = useState('');
+  const [phoneticFr, setPhoneticFr] = useState('');
+  const [phoneticEn, setPhoneticEn] = useState('');
+  const [phoneticIpa, setPhoneticIpa] = useState('');
+  const [phoneticFeedback, setPhoneticFeedback] = useState('');
+  const [phoneticPreviewInput, setPhoneticPreviewInput] = useState('Oignon, chaos, 14:30, OpenCode v2.1');
+  const [phoneticPreviewOutput, setPhoneticPreviewOutput] = useState('');
+  const [phoneticBusy, setPhoneticBusy] = useState(false);
+
   useEffect(() => {
     if (!isOpen) return;
-    fetchModalApi<{ providers?: Array<{ id: string; configured: boolean }> }>('/api/providers')
+    fetchModalApi<{
+      providers?: Array<{ id: string; configured: boolean; maskedKey?: string; keyWarning?: string | null }>;
+    }>('/api/providers')
       .then((data) => {
         const map: Record<string, boolean> = {};
+        const masked: Record<string, string> = {};
+        const warnings: Record<string, string> = {};
         for (const p of data.providers || []) {
           map[p.id] = Boolean(p.configured);
+          if (p.maskedKey) masked[p.id] = p.maskedKey;
+          if (p.keyWarning) warnings[p.id] = p.keyWarning;
         }
         setProviderStatus(map);
+        setProviderMasked(masked);
+        setProviderWarnings(warnings);
       })
       .catch(() => {});
 
@@ -246,12 +287,24 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
 
   if (!isOpen) return null;
 
+  const cleanLocalKeys = (rawMap: Record<string, string>) => {
+    const cleaned: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawMap)) {
+      if (typeof v === 'string' && v.trim()) {
+        cleaned[k] = v.trim().replace(/^['"]+|['"]+$/g, '');
+      }
+    }
+    return cleaned;
+  };
+
   const saveKeys = async () => {
+    const cleaned = cleanLocalKeys(keys);
+    setKeys(cleaned);
     // 1. Immediately persist to localStorage for instant client-side resiliency
     try {
-      localStorage.setItem('copernic_api_keys', JSON.stringify(keys));
-      if (keys.GEMINI_API_KEY?.trim()) {
-        localStorage.setItem('copernic_gemini_key', keys.GEMINI_API_KEY.trim());
+      localStorage.setItem('copernic_api_keys', JSON.stringify(cleaned));
+      if (cleaned.GEMINI_API_KEY) {
+        localStorage.setItem('copernic_gemini_key', cleaned.GEMINI_API_KEY);
       } else {
         localStorage.removeItem('copernic_gemini_key');
       }
@@ -259,27 +312,119 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
       // ignore
     }
 
-    // 2. Persist to backend on disk (backend/data/api_keys.json)
+    // 2. Persist to backend on disk (backend/data/api_keys.json & .env)
     try {
-      const data = await fetchModalApi<{ providers?: Array<{ id: string; configured: boolean }> }>('/api/providers/keys', {
+      const data = await fetchModalApi<{
+        providers?: Array<{ id: string; configured: boolean; maskedKey?: string; keyWarning?: string | null }>;
+      }>('/api/providers/keys', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ keys }),
+        body: JSON.stringify({ keys: cleaned }),
       });
       const map: Record<string, boolean> = {};
-      for (const p of data.providers || []) map[p.id] = Boolean(p.configured);
+      const masked: Record<string, string> = {};
+      const warnings: Record<string, string> = {};
+      for (const p of data.providers || []) {
+        map[p.id] = Boolean(p.configured);
+        if (p.maskedKey) masked[p.id] = p.maskedKey;
+        if (p.keyWarning) warnings[p.id] = p.keyWarning;
+      }
       setProviderStatus(map);
-      setTestResults((prev) => ({ ...prev, _saved: 'Clés enregistrées et persistées (sur disque et dans le HUD).' }));
+      setProviderMasked(masked);
+      setProviderWarnings(warnings);
+      setTestResults((prev) => ({
+        ...prev,
+        _saved: 'Clés nettoyées, enregistrées et synchronisées (.env + disque + HUD).',
+      }));
+      onKeysUpdated?.();
     } catch {
       setTestResults((prev) => ({
         ...prev,
         _saved: 'Clés enregistrées localement dans votre session HUD Copernic.',
       }));
+      onKeysUpdated?.();
+    }
+  };
+
+  const handleAddPhoneticEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!phoneticWord.trim() || !phoneticFr.trim()) return;
+    setPhoneticBusy(true);
+    setPhoneticFeedback('');
+    try {
+      const data = await fetchModalApi<{ ok?: boolean; entries?: PhoneticEntry[]; error?: string }>('/api/phonetics', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          word: phoneticWord.trim(),
+          phoneticFr: phoneticFr.trim(),
+          phoneticEn: phoneticEn.trim() || undefined,
+          ipa: phoneticIpa.trim() || undefined,
+          lang: preferences.language.startsWith('en') ? 'en' : 'fr',
+        }),
+      });
+      if (data.entries) {
+        onPhoneticsUpdated?.(data.entries);
+        setPhoneticWord('');
+        setPhoneticFr('');
+        setPhoneticEn('');
+        setPhoneticIpa('');
+        setPhoneticFeedback('Mot enregistré dans la base phonétique.');
+      } else {
+        setPhoneticFeedback(data.error || 'Impossible d’ajouter ce mot.');
+      }
+    } catch (err) {
+      setPhoneticFeedback((err as Error).message);
+    } finally {
+      setPhoneticBusy(false);
+    }
+  };
+
+  const handleDeletePhoneticEntry = async (id: string) => {
+    setPhoneticBusy(true);
+    try {
+      const data = await fetchModalApi<{ ok?: boolean; entries?: PhoneticEntry[] }>(
+        `/api/phonetics/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+      );
+      if (data.entries) {
+        onPhoneticsUpdated?.(data.entries);
+        setPhoneticFeedback('Règle personnalisée supprimée.');
+      }
+    } catch (err) {
+      setPhoneticFeedback((err as Error).message);
+    } finally {
+      setPhoneticBusy(false);
+    }
+  };
+
+  const handlePreviewPhonetics = async (sampleText?: string) => {
+    const textToTest = (sampleText ?? phoneticPreviewInput).trim();
+    if (!textToTest) return;
+    try {
+      const data = await fetchModalApi<{ ok?: boolean; normalized?: string }>('/api/phonetics/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: textToTest,
+          lang: preferences.language,
+          accentMode: preferences.accentMode || 'english',
+        }),
+      });
+      if (typeof data.normalized === 'string') {
+        setPhoneticPreviewOutput(data.normalized);
+      }
+    } catch (err) {
+      setPhoneticFeedback((err as Error).message);
     }
   };
 
   const testProvider = async (prov: ProviderId) => {
     const cfg = MULTI_API_PROVIDERS[prov];
+    const cleanedVal = (keys[cfg.envKey] || '').trim().replace(/^['"]+|['"]+$/g, '');
+    if (cleanedVal && cleanedVal !== keys[cfg.envKey]) {
+      setKeys((prev) => ({ ...prev, [cfg.envKey]: cleanedVal }));
+    }
     setTestResults((prev) => ({ ...prev, [prov]: 'Test en cours...' }));
     try {
       const data = await fetchModalApi<{ ok?: boolean; reply?: string; error?: string; status?: number }>('/api/providers/test', {
@@ -287,10 +432,18 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: prov,
-          apiKey: keys[cfg.envKey],
+          apiKey: cleanedVal || undefined,
           baseUrl: prov === 'opencode' ? opencodeUrl : undefined,
         }),
       });
+      if (data.ok) {
+        setProviderStatus((prev) => ({ ...prev, [prov]: true }));
+        setProviderWarnings((prev) => {
+          const next = { ...prev };
+          delete next[prov];
+          return next;
+        });
+      }
       setTestResults((prev) => ({
         ...prev,
         [prov]: data.ok ? `Connecté (${data.reply || 'HTTP 200'})` : `Échec: ${data.error || data.status}`,
@@ -499,21 +652,36 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                   </div>
                 </div>
 
-                <div className="space-y-1.5 pt-1">
-                  <label htmlFor="pref-wake-greeting" className="block text-xs font-medium text-slate-300">
-                    Phrase d&apos;accueil prononcée à l&apos;activation du micro
-                  </label>
-                  <input
-                    id="pref-wake-greeting"
-                    type="text"
-                    value={preferences.wakeGreeting}
-                    onChange={(e) => onUpdatePreferences({ wakeGreeting: e.target.value })}
-                    placeholder="Welcome Sir"
-                    className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 text-xs text-cyan-200 focus:border-cyan-400 focus:outline-none"
-                  />
-                  <p className="text-[11px] text-slate-400">
-                    Par défaut <span className="font-mono text-white">Welcome Sir</span> (prononcé en anglais au démarrage du micro même si la langue globale reste en français).
-                  </p>
+                <div className="space-y-2 pt-1">
+                  <span className="block text-xs font-medium text-slate-300">
+                    Mode vocal des réponses de Copernic
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onUpdatePreferences({ voiceEnabled: true, voiceMode: 'always_audio' })}
+                      className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                        preferences.voiceEnabled && preferences.voiceMode !== 'text_only'
+                          ? 'border-cyan-400 bg-cyan-400/15 text-cyan-200'
+                          : 'border-white/15 text-slate-300 hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="font-semibold">Répondre toujours en Audio</div>
+                      <div className="text-[10px] text-slate-400">Lecture vocale automatique + texte</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onUpdatePreferences({ voiceEnabled: false, voiceMode: 'text_only' })}
+                      className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                        !preferences.voiceEnabled || preferences.voiceMode === 'text_only'
+                          ? 'border-red-400 bg-red-500/15 text-red-200'
+                          : 'border-white/15 text-slate-300 hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="font-semibold">Couper la voix (Texte seul)</div>
+                      <div className="text-[10px] text-slate-400">Silencieux sauf clic manuel</div>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-1.5 pt-2">
@@ -765,8 +933,40 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                     <option value="Kore">Kore — Féminine posée</option>
                     <option value="Zephyr">Zephyr — Neutre douce</option>
                   </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-medium text-slate-300">
+                    Accent &amp; Diction Phonétique
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onUpdatePreferences({ accentMode: 'english' })}
+                      className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                        (preferences.accentMode || 'english') === 'english'
+                          ? 'border-cyan-400 bg-cyan-400/15 text-cyan-200'
+                          : 'border-white/15 text-slate-300 hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="font-semibold">Accent Anglais en Français</div>
+                      <div className="text-[10px] text-slate-400">Style JARVIS / Gentleman britannique</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onUpdatePreferences({ accentMode: 'native' })}
+                      className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                        preferences.accentMode === 'native'
+                          ? 'border-cyan-400 bg-cyan-400/15 text-cyan-200'
+                          : 'border-white/15 text-slate-300 hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="font-semibold">Français Natif Standard</div>
+                      <div className="text-[10px] text-slate-400">Diction française classique</div>
+                    </button>
+                  </div>
                   <p className="text-[11px] text-slate-400">
-                    Dictionnaire phonétique actif : prononce naturellement <span className="font-mono text-white">OpenCode</span>, <span className="font-mono text-white">GitHub</span>, <span className="font-mono text-white">Bluetooth</span>, <span className="font-mono text-white">WebRTC</span>, etc.
+                    Bibliothèque <span className="font-mono text-white">phoneticPronunciation</span> + <span className="font-mono text-white">num2words</span> active : énonce proprement chiffres, unités et mots irréguliers (<span className="font-mono text-white">OpenCode</span>, <span className="font-mono text-white">GitHub</span>, <span className="font-mono text-white">WebRTC</span>, <span className="font-mono text-white">oignon</span>, <span className="font-mono text-white">chaos</span>).
                   </p>
                 </div>
 
@@ -827,6 +1027,19 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                 <div className="space-y-2.5 border-t border-white/10 pt-3">
                   <label className="flex items-center justify-between cursor-pointer text-xs">
                     <div>
+                      <div className="font-medium text-white">Afficher la télémétrie matérielle sur le HUD</div>
+                      <div className="text-[11px] text-slate-400">Masquer pour un HUD épuré (orbe seul) ou réafficher à tout moment</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={preferences.showTelemetry ?? true}
+                      onChange={(e) => onUpdatePreferences({ showTelemetry: e.target.checked })}
+                      className="h-4 w-4 accent-cyan-400"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between cursor-pointer text-xs">
+                    <div>
                       <div className="font-medium text-white">Écoute continue par mot-clé « Copernic »</div>
                       <div className="text-[11px] text-slate-400">Déclenche l&apos;assistant uniquement si le mot-clé est prononcé</div>
                     </div>
@@ -881,6 +1094,188 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* Base de données phonétique & diction */}
+              <div className="lg:col-span-2 rounded-xl border border-white/10 bg-black p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <BookOpen className="h-4 w-4 text-cyan-400" />
+                    <div>
+                      <h3 className="font-display text-sm font-semibold text-white">
+                        Base de données phonétique &amp; diction ({phoneticEntries.length} mots / règles)
+                      </h3>
+                      <p className="text-[11px] text-slate-400">
+                        Corrige automatiquement les mots irréguliers français/anglais (oignon, août, chaos, œufs, accueil), termes tech, acronymes, heures et versions.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Testeur / Aperçu phonétique */}
+                <div className="rounded-lg border border-cyan-400/20 bg-[#090c12] p-3.5 space-y-2.5">
+                  <div className="text-xs font-medium text-cyan-200">
+                    Tester comment Copernic lit une phrase
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="text"
+                      value={phoneticPreviewInput}
+                      onChange={(e) => setPhoneticPreviewInput(e.target.value)}
+                      placeholder="Ex: Oignon, chaos, 14:30, OpenCode v2.1"
+                      className="min-w-[220px] flex-1 rounded-lg border border-white/15 bg-black px-3 py-1.5 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handlePreviewPhonetics()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/10"
+                    >
+                      <span>Convertir en phonétique</span>
+                    </button>
+                    {onSpeakPreview && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handlePreviewPhonetics();
+                          if (phoneticPreviewInput.trim()) onSpeakPreview(phoneticPreviewInput.trim());
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-black hover:bg-slate-200"
+                      >
+                        <Volume2 className="h-3.5 w-3.5" />
+                        <span>Écouter</span>
+                      </button>
+                    )}
+                  </div>
+                  {phoneticPreviewOutput && (
+                    <div className="rounded-md border border-white/10 bg-black px-3 py-2 text-xs text-cyan-200 font-mono">
+                      Lecture vocale : {phoneticPreviewOutput}
+                    </div>
+                  )}
+                </div>
+
+                {/* Ajouter une règle personnalisée */}
+                <form onSubmit={handleAddPhoneticEntry} className="grid grid-cols-1 gap-2 sm:grid-cols-12 items-end">
+                  <div className="sm:col-span-3 space-y-1">
+                    <label htmlFor="phonetic-word-input" className="block text-[11px] text-slate-400">
+                      Mot écrit
+                    </label>
+                    <input
+                      id="phonetic-word-input"
+                      type="text"
+                      value={phoneticWord}
+                      onChange={(e) => setPhoneticWord(e.target.value)}
+                      placeholder="Ex: Copernic, Abdoul, SaaS"
+                      className="w-full rounded-lg border border-white/15 bg-[#090c12] px-2.5 py-1.5 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-4 space-y-1">
+                    <label htmlFor="phonetic-fr-input" className="block text-[11px] text-slate-400">
+                      Comment le prononcer (FR)
+                    </label>
+                    <input
+                      id="phonetic-fr-input"
+                      type="text"
+                      value={phoneticFr}
+                      onChange={(e) => setPhoneticFr(e.target.value)}
+                      placeholder="Ex: Ko-pèr-nik"
+                      className="w-full rounded-lg border border-white/15 bg-[#090c12] px-2.5 py-1.5 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-3 space-y-1">
+                    <label htmlFor="phonetic-ipa-input" className="block text-[11px] text-slate-400">
+                      API / IPA (optionnel)
+                    </label>
+                    <input
+                      id="phonetic-ipa-input"
+                      type="text"
+                      value={phoneticIpa}
+                      onChange={(e) => setPhoneticIpa(e.target.value)}
+                      placeholder="Ex: /kɔ.pɛʁ.nik/"
+                      className="w-full rounded-lg border border-white/15 bg-[#090c12] px-2.5 py-1.5 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <button
+                      type="submit"
+                      disabled={phoneticBusy || !phoneticWord.trim() || !phoneticFr.trim()}
+                      className="inline-flex w-full items-center justify-center gap-1 rounded-lg bg-cyan-400 px-3 py-1.5 text-xs font-semibold text-black hover:bg-cyan-300 disabled:opacity-40"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Ajouter</span>
+                    </button>
+                  </div>
+                </form>
+
+                {phoneticFeedback && (
+                  <div className="text-[11px] text-cyan-300">{phoneticFeedback}</div>
+                )}
+
+                {/* Recherche & Liste */}
+                <div className="space-y-2">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={phoneticSearch}
+                      onChange={(e) => setPhoneticSearch(e.target.value)}
+                      placeholder="Rechercher dans la base phonétique (ex: oignon, github, chaos, kubectl)..."
+                      className="w-full rounded-lg border border-white/15 bg-[#090c12] py-1.5 pl-9 pr-3 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="max-h-56 overflow-y-auto rounded-lg border border-white/10 bg-[#07090e]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="sticky top-0 border-b border-white/10 bg-[#0b0f17] text-[10px] uppercase text-slate-400">
+                        <tr>
+                          <th className="px-3 py-2">Mot</th>
+                          <th className="px-3 py-2">API (IPA)</th>
+                          <th className="px-3 py-2">Lecture FR</th>
+                          <th className="px-3 py-2">Lecture EN</th>
+                          <th className="px-3 py-2 text-right">Catégorie</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/5">
+                        {phoneticEntries
+                          .filter((entry) => {
+                            const q = phoneticSearch.trim().toLowerCase();
+                            if (!q) return true;
+                            return (
+                              entry.word.toLowerCase().includes(q) ||
+                              entry.phoneticFr.toLowerCase().includes(q) ||
+                              entry.phoneticEn.toLowerCase().includes(q) ||
+                              entry.ipa.toLowerCase().includes(q) ||
+                              entry.category.toLowerCase().includes(q)
+                            );
+                          })
+                          .slice(0, 60)
+                          .map((entry) => (
+                            <tr key={entry.id} className="hover:bg-white/5">
+                              <td className="px-3 py-1.5 font-medium text-white">{entry.word}</td>
+                              <td className="px-3 py-1.5 font-mono text-[11px] text-slate-400">{entry.ipa || '—'}</td>
+                              <td className="px-3 py-1.5 text-cyan-200">{entry.phoneticFr}</td>
+                              <td className="px-3 py-1.5 text-slate-300">{entry.phoneticEn}</td>
+                              <td className="px-3 py-1.5 text-right">
+                                {entry.category === 'custom' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeletePhoneticEntry(entry.id)}
+                                    className="inline-flex items-center gap-1 rounded border border-red-400/30 px-1.5 py-0.5 text-[10px] text-red-300 hover:bg-red-500/20"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    <span>Suppr</span>
+                                  </button>
+                                ) : (
+                                  <span className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-400">
+                                    {entry.category}
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 
@@ -888,54 +1283,96 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
           {activeTab === 'providers' && (
             <div className="space-y-6">
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                {Object.values(MULTI_API_PROVIDERS).map((prov) => (
-                  <div
-                    key={prov.id}
-                    className="rounded-xl border border-white/10 bg-black p-4 space-y-3"
-                  >
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <h4 className="font-display text-sm font-semibold text-white">{prov.label}</h4>
-                        <span className="font-mono text-[11px] text-slate-400">{prov.envKey}</span>
+                {Object.values(MULTI_API_PROVIDERS).map((prov) => {
+                  const isActive = activeProvider === prov.id;
+                  const warning = providerWarnings[prov.id];
+                  const masked = providerMasked[prov.id];
+                  return (
+                    <div
+                      key={prov.id}
+                      className={`rounded-xl border bg-black p-4 space-y-3 ${
+                        isActive ? 'border-cyan-400/60' : 'border-white/10'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h4 className="font-display text-sm font-semibold text-white">{prov.label}</h4>
+                            {isActive && (
+                              <span className="rounded bg-cyan-400/20 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200">
+                                Actif
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-mono text-[11px] text-slate-400">
+                            {prov.envKey}
+                            {masked ? ` (${masked})` : ''}
+                          </span>
+                        </div>
+                        <span
+                          className={`text-xs ${
+                            warning
+                              ? 'text-amber-300'
+                              : providerStatus[prov.id]
+                                ? 'text-cyan-300'
+                                : 'text-slate-400'
+                          }`}
+                        >
+                          {providerStatus[prov.id] ? 'Configurée' : 'Non configurée'}
+                        </span>
                       </div>
-                      <span className="text-xs text-slate-300">
-                        {providerStatus[prov.id] ? 'Configurée' : 'Non configurée'}
-                      </span>
-                    </div>
 
-                    <input
-                      type="password"
-                      value={keys[prov.envKey] || ''}
-                      onChange={(e) => setKeys((prev) => ({ ...prev, [prov.envKey]: e.target.value }))}
-                      placeholder={`Coller ${prov.envKey}...`}
-                      aria-label={`Clé API ${prov.label}`}
-                      className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 font-mono text-xs text-white placeholder:text-slate-600 focus:border-cyan-400 focus:outline-none"
-                    />
-
-                    {prov.id === 'opencode' && (
-                      <input
-                        type="text"
-                        value={opencodeUrl}
-                        onChange={(e) => setOpencodeUrl(e.target.value)}
-                        aria-label="Endpoint OpenCode Zen"
-                        className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 font-mono text-xs text-cyan-200 focus:border-cyan-400 focus:outline-none"
-                      />
-                    )}
-
-                    <div className="flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => testProvider(prov.id)}
-                        className="rounded-lg border border-white/20 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/10"
-                      >
-                        Tester la connexion
-                      </button>
-                      {testResults[prov.id] && (
-                        <span className="text-[11px] text-cyan-300 truncate">{testResults[prov.id]}</span>
+                      {warning && (
+                        <div className="rounded-md border border-amber-400/30 bg-amber-400/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                          {warning}
+                        </div>
                       )}
+
+                      <input
+                        type="password"
+                        value={keys[prov.envKey] || ''}
+                        onChange={(e) => setKeys((prev) => ({ ...prev, [prov.envKey]: e.target.value }))}
+                        placeholder={masked ? `Clé active (${masked}) — coller pour remplacer...` : `Coller ${prov.envKey}...`}
+                        aria-label={`Clé API ${prov.label}`}
+                        className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                      />
+
+                      {prov.id === 'opencode' && (
+                        <input
+                          type="text"
+                          value={opencodeUrl}
+                          onChange={(e) => setOpencodeUrl(e.target.value)}
+                          aria-label="Endpoint OpenCode Zen"
+                          className="w-full rounded-lg border border-white/15 bg-[#090c12] px-3 py-2 font-mono text-xs text-cyan-200 focus:border-cyan-400 focus:outline-none"
+                        />
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => testProvider(prov.id)}
+                            className="rounded-lg border border-white/20 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/10"
+                          >
+                            Tester la connexion
+                          </button>
+                          {onSelectProvider && !isActive && (
+                            <button
+                              type="button"
+                              onClick={() => onSelectProvider(prov.id)}
+                              className="rounded-lg border border-cyan-400/40 px-2.5 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-400/15"
+                            >
+                              Activer
+                            </button>
+                          )}
+                        </div>
+                        {testResults[prov.id] && (
+                          <span className="text-[11px] text-cyan-300 truncate max-w-[200px]">{testResults[prov.id]}</span>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/10 pt-4">
@@ -1473,17 +1910,32 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
                     Copernic extrait les préférences, projets et habitudes depuis vos exports `.json`, `.md` ou `.txt` pour mieux vous connaître dès la première requête.
                   </p>
                 </div>
-                <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-slate-200">
-                  <Upload className="h-3.5 w-3.5" />
-                  <span>Importer un export (.json / .md / .txt)</span>
-                  <input
-                    type="file"
-                    accept=".json,.md,.txt"
-                    multiple
-                    onChange={handleImportMemoryFiles}
-                    className="sr-only"
-                  />
-                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onClearConversationHistory && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await onClearConversationHistory();
+                        setMemoryFeedback('Mémoire des échanges récents effacée.');
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 px-3 py-2 text-xs text-slate-200 hover:bg-white/10"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Effacer la mémoire récente</span>
+                    </button>
+                  )}
+                  <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-slate-200">
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Importer un export (.json / .md / .txt)</span>
+                    <input
+                      type="file"
+                      accept=".json,.md,.txt"
+                      multiple
+                      onChange={handleImportMemoryFiles}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
               </div>
 
               {memoryFeedback && (

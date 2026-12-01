@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bot, ChevronDown, ChevronUp, Lock, Send, Terminal } from 'lucide-react';
+import { Bot, ChevronDown, ChevronUp, ExternalLink, Lock, Send, Square, Terminal, Volume2 } from 'lucide-react';
 
 export interface TranscriptEntry {
   id: string;
@@ -8,6 +8,8 @@ export interface TranscriptEntry {
   provider?: string;
   text: string;
   cliLogs?: string[];
+  sources?: Array<{ title: string; url: string }>;
+  streaming?: boolean;
   timestamp: string;
 }
 
@@ -16,6 +18,8 @@ interface TranscriptDrawerProps {
   isOpen: boolean;
   onToggleOpen: () => void;
   onSendPrompt: (prompt: string) => void;
+  onAbortPrompt?: () => void;
+  onSpeakMessage?: (text: string) => void;
   isBusy: boolean;
   activeAgentName: string;
   isAgentLocked: boolean;
@@ -26,6 +30,8 @@ export const TranscriptDrawer: React.FC<TranscriptDrawerProps> = ({
   isOpen,
   onToggleOpen,
   onSendPrompt,
+  onAbortPrompt,
+  onSpeakMessage,
   isBusy,
   activeAgentName,
   isAgentLocked,
@@ -92,9 +98,43 @@ export const TranscriptDrawer: React.FC<TranscriptDrawerProps> = ({
                         <span className="font-mono text-slate-400">{entry.provider}</span>
                       </>
                     )}
-                    <span className="ml-auto font-mono text-[10px] text-slate-500">{entry.timestamp}</span>
+                    <div className="ml-auto flex items-center gap-2">
+                      {entry.role === 'copernic' && !entry.streaming && entry.text.trim() && onSpeakMessage && (
+                        <button
+                          type="button"
+                          onClick={() => onSpeakMessage(entry.text)}
+                          aria-label="Lire la réponse à voix haute"
+                          title="Écouter en audio"
+                          className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-cyan-300 transition-colors"
+                        >
+                          <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                      <span className="font-mono text-[10px] text-slate-500">{entry.timestamp}</span>
+                    </div>
                   </div>
-                  <p className="text-slate-200 leading-relaxed whitespace-pre-wrap">{entry.text}</p>
+                  <p className="text-slate-200 leading-relaxed whitespace-pre-wrap">
+                    {entry.text || (entry.streaming ? 'Réflexion...' : '')}
+                    {entry.streaming && (
+                      <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-cyan-400 align-middle" />
+                    )}
+                  </p>
+                  {entry.sources && entry.sources.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {entry.sources.slice(0, 4).map((src, i) => (
+                        <a
+                          key={`${entry.id}-src-${i}`}
+                          href={src.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded border border-white/15 bg-black/70 px-2 py-0.5 text-[10px] text-cyan-300 hover:border-cyan-400/50 hover:text-white max-w-[220px]"
+                        >
+                          <ExternalLink className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                          <span className="truncate">{src.title}</span>
+                        </a>
+                      ))}
+                    </div>
+                  )}
                   {entry.cliLogs && entry.cliLogs.length > 0 && (
                     <pre className="mt-1 rounded-md border border-white/10 bg-black p-2 font-mono text-[11px] text-cyan-200 overflow-x-auto">
                       {entry.cliLogs.join('\n')}
@@ -143,15 +183,27 @@ export const TranscriptDrawer: React.FC<TranscriptDrawerProps> = ({
           placeholder="Parler ou saisir (/opencode, diagnostic...)"
           className="min-w-0 flex-1 bg-transparent px-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
         />
-        <button
-          type="submit"
-          disabled={isBusy || !input.trim()}
-          aria-label="Envoyer la commande"
-          className="inline-flex h-7 items-center gap-1 rounded-md bg-white px-2.5 text-[11px] font-semibold text-black hover:bg-slate-200 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
-        >
-          <Send className="h-3 w-3" aria-hidden="true" />
-          <span>{isBusy ? '...' : 'Envoyer'}</span>
-        </button>
+        {isBusy && onAbortPrompt ? (
+          <button
+            type="button"
+            onClick={onAbortPrompt}
+            aria-label="Arrêter la réponse en cours"
+            className="inline-flex h-7 items-center gap-1 rounded-md bg-red-500/20 border border-red-400/50 px-2.5 text-[11px] font-semibold text-red-200 hover:bg-red-500/30 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+            <span>Stop</span>
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={isBusy || !input.trim()}
+            aria-label="Envoyer la commande"
+            className="inline-flex h-7 items-center gap-1 rounded-md bg-white px-2.5 text-[11px] font-semibold text-black hover:bg-slate-200 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Send className="h-3 w-3" aria-hidden="true" />
+            <span>Envoyer</span>
+          </button>
+        )}
       </form>
     </section>
   );

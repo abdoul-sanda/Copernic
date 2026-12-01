@@ -1,11 +1,15 @@
 import asyncio
+import json
 import os
 import subprocess
+from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, Optional
 
 import httpx
 from google import genai
 from google.genai import types
+
+DATA_KEYS_FILE = Path(__file__).resolve().parent / "data" / "api_keys.json"
 
 PROVIDERS = {
     "openai": {
@@ -30,7 +34,7 @@ PROVIDERS = {
         "label": "OpenRouter",
         "env_key": "OPENROUTER_API_KEY",
         "base_url": "https://openrouter.ai/api/v1",
-        "models": ["anthropic/claude-3.7-sonnet", "openai/gpt-4o", "google/gemini-2.5-pro", "deepseek/deepseek-r1"],
+        "models": ["deepseek/deepseek-chat", "anthropic/claude-3.7-sonnet", "openai/gpt-4o", "deepseek/deepseek-r1"],
     },
     "opencode": {
         "label": "OpenCode Zen / CLI",
@@ -46,10 +50,23 @@ class MultiLLMRouter:
         self.active_provider = os.getenv("COPERNIC_ACTIVE_PROVIDER", "google")
         self.active_model = os.getenv("COPERNIC_ACTIVE_MODEL", "gemini-4-hydrogen")
 
+    def _resolve_key(self, env_key: str) -> str:
+        val = os.getenv(env_key, "").strip().strip("'\"")
+        if val:
+            return val
+        if DATA_KEYS_FILE.exists():
+            try:
+                saved = json.loads(DATA_KEYS_FILE.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and isinstance(saved.get(env_key), str):
+                    return saved[env_key].strip().strip("'\"")
+            except Exception:
+                pass
+        return ""
+
     def get_status(self) -> Dict[str, Any]:
         status = {}
         for key, cfg in PROVIDERS.items():
-            val = os.getenv(cfg["env_key"], "")
+            val = self._resolve_key(cfg["env_key"])
             status[key] = {
                 "label": cfg["label"],
                 "configured": bool(val.strip()),
@@ -66,7 +83,7 @@ class MultiLLMRouter:
         cfg = PROVIDERS.get(provider)
         if not cfg:
             return {"ok": False, "error": f"Fournisseur inconnu: {provider}"}
-        token = (api_key or os.getenv(cfg["env_key"], "")).strip()
+        token = (api_key or self._resolve_key(cfg["env_key"])).strip()
         if not token:
             return {"ok": False, "error": f"Cle manquante ({cfg['env_key']})"}
         try:
@@ -89,27 +106,11 @@ class MultiLLMRouter:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    async def complete(
-        self,
-        prompt: str,
-        system_prompt: str = "",
-        provider: Optional[str] = None,
-        model: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        prov = provider or self.active_provider
-        mdl = model or self.active_model
+    async def _complete_single(self, prov: str, mdl: str, token: str, prompt: str, system_prompt: str) -> Dict[str, Any]:
         cfg = PROVIDERS.get(prov, PROVIDERS["google"])
-        token = os.getenv(cfg["env_key"], "").strip()
-
-        if not token:
-            return {
-                "provider": prov,
-                "model": mdl,
-                "text": f"[Mode Local] Cle API {cfg['env_key']} non configuree. Commande recue: {prompt}",
-                "simulated": True,
-            }
-
         if prov == "google":
+            if token.startswith("AQ."):
+                raise ValueError("Jeton AQ... non supporte pour Gemini API")
             client = genai.Client(api_key=token)
             resp = client.models.generate_content(
                 model=mdl,
@@ -125,7 +126,7 @@ class MultiLLMRouter:
                     headers={"x-api-key": token, "anthropic-version": "2023-06-01", "content-type": "application/json"},
                     json={
                         "model": mdl,
-                        "max_tokens": 2048,
+                        "max_tokens": 1024,
                         "system": system_prompt,
                         "messages": [{"role": "user", "content": prompt}],
                     },
@@ -149,12 +150,52 @@ class MultiLLMRouter:
             r = await client.post(
                 f"{base_url}/chat/completions",
                 headers=headers,
-                json={"model": mdl, "messages": messages, "temperature": 0.4},
+                json={"model": mdl, "max_tokens": 1024, "messages": messages, "temperature": 0.4},
             )
             r.raise_for_status()
             data = r.json()
             text = data["choices"][0]["message"]["content"]
             return {"provider": prov, "model": mdl, "text": text, "simulated": False}
+
+    async def complete(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        primary = provider or self.active_provider
+        primary_mdl = model or self.active_model
+        defaults = {
+            "google": "gemini-4-hydrogen",
+            "openrouter": "deepseek/deepseek-chat",
+            "openai": "gpt-4o-mini",
+            "anthropic": "claude-3-5-haiku-20241022",
+            "opencode": "opencode/claude-3.7-sonnet",
+        }
+        candidates = [(primary, primary_mdl)] + [
+            (p, defaults[p]) for p in ("google", "openrouter", "openai", "anthropic", "opencode") if p != primary
+        ]
+        for prov, mdl in candidates:
+            cfg = PROVIDERS.get(prov)
+            if not cfg:
+                continue
+            token = self._resolve_key(cfg["env_key"])
+            if not token:
+                continue
+            try:
+                res = await self._complete_single(prov, mdl, token, prompt, system_prompt)
+                if res.get("text"):
+                    return res
+            except Exception:
+                continue
+
+        return {
+            "provider": primary,
+            "model": primary_mdl,
+            "text": f"[Mode Local] Aucune cle API valide configuree. Commande recue: {prompt}",
+            "simulated": True,
+        }
 
     async def run_opencode_cli(self, task_prompt: str, cwd: Optional[str] = None) -> AsyncGenerator[str, None]:
         cli_bin = os.getenv("OPENCODE_CLI_PATH", "opencode")

@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   Bell,
   Bot,
   Cpu,
+  EyeOff,
   Lock,
   Mic,
   MicOff,
@@ -11,7 +13,10 @@ import {
   Settings,
   Smartphone,
   Sparkles,
+  Volume2,
+  VolumeX,
   Wifi,
+  X,
 } from 'lucide-react';
 import { MULTI_API_PROVIDERS, OrbState, ProviderId } from '../utils/copernicEngine';
 import { ClientDeviceTelemetry } from '../utils/deviceTelemetry';
@@ -57,17 +62,27 @@ interface HudWidgetsProps {
   micActive: boolean;
   micStatusLabel?: string;
   onToggleMic: () => void;
+  voiceEnabled: boolean;
+  onToggleVoice: () => void;
+  showTelemetry: boolean;
+  onToggleTelemetry: () => void;
   mobileTransport: 'wifi' | 'bluetooth' | 'disconnected';
   callState: CallSessionState;
   onAnswerCall: () => void;
   onEndCall: () => void;
   notifications: HudNotification[];
+  onDismissNotification: (id: string) => void;
+  onClearNotifications: () => void;
   onOpenSettings: () => void;
   transcript: TranscriptEntry[];
   drawerOpen: boolean;
   onToggleDrawer: () => void;
   onSendPrompt: (prompt: string) => void;
+  onAbortPrompt?: () => void;
+  onSpeakMessage?: (text: string) => void;
   isBusy: boolean;
+  onOpenTaskManager: () => void;
+  onToggleMiniCompanion: () => void;
 }
 
 const STATE_LABELS: Record<OrbState, string> = {
@@ -92,17 +107,27 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
   micActive,
   micStatusLabel,
   onToggleMic,
+  voiceEnabled,
+  onToggleVoice,
+  showTelemetry,
+  onToggleTelemetry,
   mobileTransport,
   callState,
   onAnswerCall,
   onEndCall,
   notifications,
+  onDismissNotification,
+  onClearNotifications,
   onOpenSettings,
   transcript,
   drawerOpen,
   onToggleDrawer,
   onSendPrompt,
+  onAbortPrompt,
+  onSpeakMessage,
   isBusy,
+  onOpenTaskManager,
+  onToggleMiniCompanion,
 }) => {
   const [now, setNow] = useState(() => new Date());
   const [notifExpanded, setNotifExpanded] = useState(false);
@@ -185,22 +210,34 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
           </div>
         </section>
 
-        {/* Top Right: Real Hardware Telemetry (User Device + Host OS) */}
-        <aside
-          aria-label="Télémétrie matérielle en direct"
-          className="pointer-events-auto hidden md:block w-[370px] rounded-xl border border-white/10 bg-[#07090e]/90 px-4 py-3"
-        >
-          <div className="mb-2 flex items-center justify-between gap-2 text-xs text-slate-400">
-            <span className="inline-flex items-center gap-1.5 font-medium text-slate-200 whitespace-nowrap">
-              <Cpu className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
-              {telemetry?.source === 'local-windows' ? 'PC Windows Local' : 'Appareil & Hôte'}
-            </span>
-            <span className="font-mono text-[11px] text-cyan-300 truncate tabular-nums">
-              {telemetry?.source === 'local-windows'
-                ? telemetry.hostname || 'WINDOWS-PC'
-                : clientTelemetry?.deviceLabel || telemetry?.hostname || 'Détection...'}
-            </span>
-          </div>
+        {/* Top Right: Real Hardware Telemetry (User Device + Host OS) — Hideable */}
+        {showTelemetry ? (
+          <aside
+            aria-label="Télémétrie matérielle en direct"
+            className="pointer-events-auto hidden md:block w-[370px] rounded-xl border border-white/10 bg-[#07090e]/90 px-4 py-3"
+          >
+            <div className="mb-2 flex items-center justify-between gap-2 text-xs text-slate-400">
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-200 whitespace-nowrap">
+                <Cpu className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                {telemetry?.source === 'local-windows' ? 'PC Windows Local' : 'Appareil & Hôte'}
+              </span>
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-mono text-[11px] text-cyan-300 truncate tabular-nums">
+                  {telemetry?.source === 'local-windows'
+                    ? telemetry.hostname || 'WINDOWS-PC'
+                    : clientTelemetry?.deviceLabel || telemetry?.hostname || 'Détection...'}
+                </span>
+                <button
+                  type="button"
+                  onClick={onToggleTelemetry}
+                  aria-label="Masquer la télémétrie"
+                  title="Masquer la télémétrie"
+                  className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white transition-colors shrink-0"
+                >
+                  <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
 
           <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-xs tabular-nums">
             <div className="flex items-center justify-between gap-2 whitespace-nowrap text-slate-300">
@@ -289,7 +326,20 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
               </span>
             </div>
           )}
-        </aside>
+          </aside>
+        ) : (
+          <div className="pointer-events-auto hidden md:flex items-center">
+            <button
+              type="button"
+              onClick={onToggleTelemetry}
+              aria-label="Afficher la télémétrie"
+              title="Afficher la télémétrie"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 bg-[#07090e]/90 text-slate-400 hover:border-white/30 hover:text-cyan-300 transition-colors"
+            >
+              <Cpu className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* UNIFIED BOTTOM DOCK (Uncluttered: Phone QR & Extensions live inside Paramètres) */}
@@ -335,12 +385,46 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
 
           <button
             type="button"
+            onClick={onToggleVoice}
+            aria-label={voiceEnabled ? 'Couper la voix de Copernic' : 'Activer la voix de Copernic'}
+            title={voiceEnabled ? 'Voix activée (cliquer pour couper)' : 'Voix coupée (cliquer pour activer l’audio)'}
+            className={`inline-flex h-10 w-10 items-center justify-center rounded-lg border transition-colors shrink-0 ${
+              voiceEnabled
+                ? 'border-cyan-400/40 bg-[#090c12] text-cyan-300 hover:border-cyan-300'
+                : 'border-red-400/40 bg-red-500/10 text-red-300 hover:border-red-300'
+            }`}
+          >
+            {voiceEnabled ? <Volume2 className="h-4 w-4" aria-hidden="true" /> : <VolumeX className="h-4 w-4" aria-hidden="true" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenTaskManager}
+            aria-label="Gestionnaire de tâches"
+            title="Gestionnaire de tâches en cours et exécutées"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/15 bg-[#090c12] text-slate-200 hover:border-cyan-400 hover:text-cyan-300 transition-colors shrink-0"
+          >
+            <Activity className="h-4 w-4" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleMiniCompanion}
+            aria-label="Mode mini compagnon de bureau"
+            title="Afficher le mini compagnon flottant"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/15 bg-[#090c12] text-slate-200 hover:border-violet-400 hover:text-violet-300 transition-colors shrink-0"
+          >
+            <Sparkles className="h-4 w-4" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenSettings}
             aria-label="Ouvrir les paramètres Copernic"
-            className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-[#090c12] px-3.5 text-xs font-medium text-slate-200 hover:border-white/30 hover:text-white transition-colors whitespace-nowrap shrink-0"
+            title="Paramètres"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/15 bg-[#090c12] text-slate-200 hover:border-white/30 hover:text-white transition-colors shrink-0"
           >
             <Settings className="h-4 w-4" aria-hidden="true" />
-            <span>Paramètres</span>
           </button>
         </div>
 
@@ -350,6 +434,8 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
           isOpen={drawerOpen}
           onToggleOpen={onToggleDrawer}
           onSendPrompt={onSendPrompt}
+          onAbortPrompt={onAbortPrompt}
+          onSpeakMessage={onSpeakMessage}
           isBusy={isBusy}
           activeAgentName={activeAgentName}
           isAgentLocked={isAgentLocked}
@@ -390,27 +476,54 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
 
           {notifExpanded && (
             <div className="absolute bottom-full right-0 mb-3 w-80 rounded-xl border border-white/15 bg-[#090c12] p-3 text-xs shadow-2xl">
-              <div className="mb-2 flex items-center justify-between font-medium text-slate-300">
+              <div className="mb-2 flex items-center justify-between gap-2 font-medium text-slate-300">
                 <span>Centre de notifications</span>
-                <button
-                  type="button"
-                  onClick={() => setNotifExpanded(false)}
-                  className="text-slate-400 hover:text-white"
-                >
-                  Fermer
-                </button>
+                <div className="flex items-center gap-2">
+                  {notifications.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onClearNotifications}
+                      className="text-[11px] text-cyan-300 hover:text-white transition-colors"
+                    >
+                      Tout effacer
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setNotifExpanded(false)}
+                    className="text-slate-400 hover:text-white"
+                  >
+                    Fermer
+                  </button>
+                </div>
               </div>
-              <ul className="max-h-44 space-y-2 overflow-y-auto">
-                {notifications.map((n) => (
-                  <li key={n.id} className="border-t border-white/10 pt-1.5">
-                    <div className="flex justify-between text-slate-200">
-                      <span className="font-medium">{n.title}</span>
-                      <span className="font-mono text-[10px] text-slate-500">{n.time}</span>
-                    </div>
-                    <p className="mt-0.5 text-slate-400">{n.detail}</p>
-                  </li>
-                ))}
-              </ul>
+              {notifications.length === 0 ? (
+                <p className="border-t border-white/10 pt-2 text-[11px] text-slate-500">
+                  Aucune notification.
+                </p>
+              ) : (
+                <ul className="max-h-44 space-y-2 overflow-y-auto">
+                  {notifications.map((n) => (
+                    <li key={n.id} className="border-t border-white/10 pt-1.5">
+                      <div className="flex items-center justify-between gap-2 text-slate-200">
+                        <span className="font-medium truncate">{n.title}</span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="font-mono text-[10px] text-slate-500">{n.time}</span>
+                          <button
+                            type="button"
+                            onClick={() => onDismissNotification(n.id)}
+                            aria-label={`Supprimer la notification ${n.title}`}
+                            className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                          >
+                            <X className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                      <p className="mt-0.5 text-slate-400">{n.detail}</p>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
 

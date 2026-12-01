@@ -6,13 +6,11 @@ import path from 'path';
 import crypto from 'crypto';
 import express from 'express';
 import QRCode from 'qrcode';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import {
   buildPersonalizedSystemPrompt,
-  evaluateTelemetryAlerts,
   extractMemorySummary,
   MULTI_API_PROVIDERS,
-  normalizeTextForSpeech,
   parseAgentFile,
   routePromptToAgent,
   type CopernicPlugin,
@@ -26,6 +24,14 @@ import {
   type McpServerConfig,
   type ProviderId,
 } from './src/utils/copernicEngine';
+import {
+  buildNeuralTtsStylePrompt,
+  convertWordToRegexPattern,
+  DEFAULT_PHONETIC_DATABASE,
+  prepareSpeechText,
+  type AccentMode,
+  type PhoneticEntry,
+} from './src/utils/phoneticPronunciation';
 
 dotenv.config();
 if (process.env.COPERNIC_ENV_FILE && fs.existsSync(process.env.COPERNIC_ENV_FILE)) {
@@ -38,6 +44,8 @@ const DATA_DIR = process.env.COPERNIC_DATA_DIR || path.join(ROOT_DIR, 'backend',
 const DIST_DIR = process.env.COPERNIC_DIST_DIR || path.join(ROOT_DIR, 'dist');
 const EXTENSIONS_FILE = path.join(DATA_DIR, 'extensions.json');
 const MEMORY_FILE = path.join(DATA_DIR, 'memory_profiles.json');
+const CONVERSATION_MEMORY_FILE = path.join(DATA_DIR, 'conversation_memory.json');
+const PHONETIC_LEXICON_FILE = path.join(DATA_DIR, 'phonetic_lexicon.json');
 const VOICES_DIR = path.join(DATA_DIR, 'voices');
 const VOICES_FILE = path.join(VOICES_DIR, 'voices.json');
 const PAIRING_TOKEN = crypto.randomBytes(16).toString('hex');
@@ -121,12 +129,12 @@ const DEFAULT_EXTENSIONS: CopernicExtensionsPayload = {
   automations: [
     {
       id: 'auto-1',
-      name: 'Vérification CPU & Nettoyage temp',
-      triggerType: 'cpu_threshold',
-      triggerValue: '85',
+      name: 'Briefing matinal & Sauvegarde workspace',
+      triggerType: 'manual',
+      triggerValue: '08:30',
       actionType: 'notify',
-      actionPayload: 'Avertissement: Charge CPU élevée détectée.',
-      enabled: true,
+      actionPayload: 'Copernic prêt pour le briefing quotidien.',
+      enabled: false,
     },
   ],
 };
@@ -175,6 +183,287 @@ function saveMemoriesToDisk(list: ImportedMemoryProfile[]): ImportedMemoryProfil
   return trimmed;
 }
 
+interface ConversationTurn {
+  role: 'user' | 'assistant';
+  text: string;
+  agent?: string;
+  timestamp: string;
+}
+
+function loadConversationMemory(): ConversationTurn[] {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(CONVERSATION_MEMORY_FILE)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(CONVERSATION_MEMORY_FILE, 'utf-8'));
+    return Array.isArray(parsed) ? (parsed as ConversationTurn[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function appendConversationTurn(role: 'user' | 'assistant', text: string, agent?: string) {
+  const clean = text.trim();
+  if (!clean) return;
+  const existing = loadConversationMemory();
+  const next = [
+    ...existing,
+    { role, text: clean.slice(0, 1200), agent, timestamp: new Date().toISOString() },
+  ].slice(-40);
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(CONVERSATION_MEMORY_FILE, JSON.stringify(next, null, 2), 'utf-8');
+}
+
+function loadPhoneticsFromDisk(): PhoneticEntry[] {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(PHONETIC_LEXICON_FILE)) {
+    fs.writeFileSync(PHONETIC_LEXICON_FILE, JSON.stringify(DEFAULT_PHONETIC_DATABASE, null, 2), 'utf-8');
+    return DEFAULT_PHONETIC_DATABASE;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(PHONETIC_LEXICON_FILE, 'utf-8')) as unknown;
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      const saved = parsed as PhoneticEntry[];
+      const savedIds = new Set(saved.map((item) => item.id));
+      return [...saved, ...DEFAULT_PHONETIC_DATABASE.filter((d) => !savedIds.has(d.id))];
+    }
+  } catch {
+    // ignore malformed file
+  }
+  return DEFAULT_PHONETIC_DATABASE;
+}
+
+function savePhoneticsToDisk(entries: PhoneticEntry[]): PhoneticEntry[] {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(PHONETIC_LEXICON_FILE, JSON.stringify(entries, null, 2), 'utf-8');
+  return entries;
+}
+
+function clearConversationMemory() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(CONVERSATION_MEMORY_FILE, '[]', 'utf-8');
+}
+
+interface WebSearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+function shouldTriggerWebSearch(prompt: string): boolean {
+  const p = prompt.trim();
+  if (/^\/web\b/i.test(p)) return true;
+  return /\b(cherche\s+sur|recherche\s+(?:web|internet|sur)|actualit[eé]s?|news|m[eé]t[eé]o|internet|sur\s+le\s+web|sur\s+le\s+net|google|en\s+ligne|aujourd'hui|en\s+ce\s+moment|prix\s+(?:de|du|des|actuel)|cours\s+de|derni[eè]re\s+version|2025|2026)\b/i.test(
+    p,
+  );
+}
+
+function cleanSearchQuery(rawQuery: string): string {
+  let q = rawQuery.replace(/^\/web\s*/i, '').trim();
+  q = q
+    .replace(/^(?:peux-tu|tu peux|svp|s'il te pla[iî]t|copernic|dis[- ]moi|fais(?:-moi)?|effectue|lance)\s+/i, '')
+    .replace(/^(?:une\s+)?recherche(?:\s+approfondie)?(?:\s+(?:sur\s+internet|sur\s+le\s+net|sur\s+le\s+web|web|google))?\s*(?:sur|à propos de|de|concernant)?\s*/i, '')
+    .replace(/^(?:cherche(?:r)?|trouve(?:r)?|regarde(?:r)?)\s*(?:sur\s+internet|sur\s+le\s+net|sur\s+le\s+web|sur\s+google)?\s*(?:sur|à propos de|qui est|qu'est-ce que)?\s*/i, '')
+    .replace(/\s+(?:et\s+r[eé]sume.*|en\s+\d+\s+phrases?.*|s'il\s+te\s+pla[iî]t.*)$/i, '')
+    .replace(/[?!.]+$/g, '')
+    .trim();
+  return q || rawQuery.trim();
+}
+
+async function searchWikipediaApi(lang: 'fr' | 'en', query: string): Promise<WebSearchResult[]> {
+  try {
+    const url = `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+      query,
+    )}&srlimit=3&format=json&utf8=1`;
+    const r = await fetch(url, {
+      headers: { 'User-Agent': 'CopernicAI/1.0 (https://copernic.local)' },
+      signal: AbortSignal.timeout(1200),
+    });
+    if (!r.ok) return [];
+    const data = (await r.json()) as {
+      query?: { search?: Array<{ title: string; pageid: number; snippet?: string }> };
+    };
+    const items = data.query?.search || [];
+    return items.map((item) => ({
+      title: `${item.title} (Wikipedia ${lang.toUpperCase()})`,
+      url: `https://${lang}.wikipedia.org/?curid=${item.pageid}`,
+      snippet: String(item.snippet || '')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&quot;/g, '"')
+        .replace(/&#039;/g, "'")
+        .replace(/\s+/g, ' ')
+        .trim(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function searchHnAlgolia(query: string): Promise<WebSearchResult[]> {
+  try {
+    const url = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(query)}&hitsPerPage=3`;
+    const r = await fetch(url, {
+      headers: { 'User-Agent': 'CopernicAI/1.0' },
+      signal: AbortSignal.timeout(1200),
+    });
+    if (!r.ok) return [];
+    const data = (await r.json()) as {
+      hits?: Array<{ title?: string; url?: string; objectID?: string; story_text?: string }>;
+    };
+    return (data.hits || [])
+      .filter((h) => h.title && (h.url || h.objectID))
+      .map((h) => ({
+        title: String(h.title),
+        url: h.url || `https://news.ycombinator.com/item?id=${h.objectID}`,
+        snippet: h.story_text
+          ? String(h.story_text).replace(/<[^>]+>/g, '').slice(0, 220)
+          : `Article web trouvé pour "${query}"`,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function searchWebLive(rawQuery: string): Promise<{ context: string; sources: Array<{ title: string; url: string }> }> {
+  const query = cleanSearchQuery(rawQuery);
+  if (!query) return { context: '', sources: [] };
+
+  const [ddgIaResults, wikiFrResults, wikiEnResults, hnResults] = await Promise.all([
+    (async (): Promise<WebSearchResult[]> => {
+      try {
+        const iaRes = await fetch(
+          `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`,
+          { headers: { 'User-Agent': 'CopernicAI/1.0' }, signal: AbortSignal.timeout(1200) },
+        );
+        if (!iaRes.ok) return [];
+        const raw = await iaRes.text();
+        if (!raw.trim()) return [];
+        const ia = JSON.parse(raw) as {
+          Heading?: string;
+          AbstractText?: string;
+          AbstractURL?: string;
+          RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
+        };
+        const out: WebSearchResult[] = [];
+        if (ia.AbstractText && ia.AbstractURL) {
+          out.push({ title: ia.Heading || query, url: ia.AbstractURL, snippet: ia.AbstractText });
+        }
+        for (const rt of ia.RelatedTopics || []) {
+          if (rt.Text && rt.FirstURL && out.length < 3) {
+            out.push({ title: rt.Text.slice(0, 80), url: rt.FirstURL, snippet: rt.Text });
+          }
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    })(),
+    searchWikipediaApi('fr', query),
+    searchWikipediaApi('en', query),
+    searchHnAlgolia(query),
+  ]);
+
+  const seenUrls = new Set<string>();
+  const results: WebSearchResult[] = [];
+  for (const r of [...ddgIaResults, ...wikiFrResults, ...wikiEnResults, ...hnResults]) {
+    if (r.url && !seenUrls.has(r.url)) {
+      seenUrls.add(r.url);
+      results.push(r);
+    }
+    if (results.length >= 5) break;
+  }
+
+  if (results.length === 0) return { context: '', sources: [] };
+  const context = results
+    .map((r, idx) => `[${idx + 1}] ${r.title} (${r.url})${r.snippet ? ` — ${r.snippet}` : ''}`)
+    .join('\n');
+  const sources = results.map((r) => ({ title: r.title, url: r.url }));
+  return { context, sources };
+}
+
+async function executeRequestedLocalOrServiceAction(
+  prompt: string,
+  extensions: CopernicExtensionsPayload,
+): Promise<{ logs: string[]; summary: string }> {
+  const logs: string[] = [];
+  const p = prompt.toLowerCase();
+  const localBackendUrl = 'http://127.0.0.1:8765';
+
+  // Volume control
+  const volMatch = p.match(/(?:volume|son)\s*(?:à|a|=|:)?\s*(\d{1,3})\s*%?/i);
+  const muteVol = /\b(coupe[rz]?\s+le\s+son|mute|muet)\b/i.test(p);
+  if (volMatch || muteVol) {
+    const level = muteVol ? 0 : Math.max(0, Math.min(100, Number(volMatch?.[1] ?? 50)));
+    try {
+      const r = await fetch(`${localBackendUrl}/api/os/volume?level=${level}`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(450),
+      });
+      if (r.ok) {
+        logs.push(`[Windows OS] Volume réglé à ${level}%`);
+        return { logs, summary: `Action Windows exécutée : volume réglé à ${level}%.` };
+      }
+    } catch {
+      logs.push(`[Info] Backend Windows local (:8765) inactif dans cette session web — action volume (${level}%) prête dès que Copernic Desktop/Python tourne sur Windows.`);
+      return { logs, summary: logs[0] };
+    }
+  }
+
+  // Brightness control
+  const brightMatch = p.match(/(?:luminosit[eé]|brightness)\s*(?:à|a|=|:)?\s*(\d{1,3})\s*%?/i);
+  if (brightMatch) {
+    const level = Math.max(5, Math.min(100, Number(brightMatch[1])));
+    try {
+      const r = await fetch(`${localBackendUrl}/api/os/brightness?level=${level}`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(450),
+      });
+      if (r.ok) {
+        logs.push(`[Windows OS] Luminosité réglée à ${level}%`);
+        return { logs, summary: `Action Windows exécutée : luminosité réglée à ${level}%.` };
+      }
+    } catch {
+      logs.push(`[Info] Backend Windows local (:8765) inactif dans cette session web — réglage luminosité (${level}%) disponible sur Windows local.`);
+      return { logs, summary: logs[0] };
+    }
+  }
+
+  // Screenshot or Webcam capture
+  if (/\b(capture\s+d'[eé]cran|screenshot|imprime\s+[eé]cran)\b/i.test(p)) {
+    try {
+      const r = await fetch(`${localBackendUrl}/api/media/screenshot`, { signal: AbortSignal.timeout(600) });
+      if (r.ok) {
+        logs.push('[Windows Vision] Capture d’écran enregistrée via :8765');
+        return { logs, summary: 'Capture d’écran Windows réalisée.' };
+      }
+    } catch {
+      logs.push('[Info] Capture d’écran locale disponible lorsque le backend Windows (:8765) ou Copernic Desktop .exe est lancé.');
+      return { logs, summary: logs[0] };
+    }
+  }
+
+  // Enabled external HTTP/Webhook services mentioned by name
+  for (const svc of extensions.services || []) {
+    if (!svc.enabled || !svc.endpoint.startsWith('http')) continue;
+    if (p.includes(svc.name.toLowerCase()) || /\b(webhook|domotique|d[eé]clenche\s+service)\b/i.test(p)) {
+      try {
+        const r = await fetch(svc.endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source: 'copernic-ai', prompt, timestamp: new Date().toISOString() }),
+          signal: AbortSignal.timeout(2500),
+        });
+        logs.push(`[Service ${svc.name}] Webhook appelé (HTTP ${r.status})`);
+        return { logs, summary: `Service externe "${svc.name}" déclenché (HTTP ${r.status}).` };
+      } catch (err) {
+        logs.push(`[Service ${svc.name}] Inaccessible : ${(err as Error).message}`);
+        return { logs, summary: logs[0] };
+      }
+    }
+  }
+
+  return { logs: [], summary: '' };
+}
+
 function loadVoicesFromDisk(): ImportedVoiceProfile[] {
   fs.mkdirSync(VOICES_DIR, { recursive: true });
   if (!fs.existsSync(VOICES_FILE)) return [];
@@ -197,13 +486,21 @@ function saveVoicesToDisk(list: ImportedVoiceProfile[]): ImportedVoiceProfile[] 
 const KEYS_FILE = path.join(DATA_DIR, 'api_keys.json');
 const runtimeKeys: Record<string, string> = {};
 
+function cleanKeyValue(raw: string): string {
+  return raw.trim().replace(/^['"]+|['"]+$/g, '').trim();
+}
+
 function loadRuntimeKeysFromDisk() {
   try {
     if (fs.existsSync(KEYS_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf-8')) as Record<string, unknown>;
       for (const [k, v] of Object.entries(parsed)) {
-        if (typeof v === 'string' && v.trim()) {
-          runtimeKeys[k] = v.trim();
+        if (typeof v === 'string') {
+          const cleaned = cleanKeyValue(v);
+          if (cleaned) {
+            runtimeKeys[k] = cleaned;
+            process.env[k] = cleaned;
+          }
         }
       }
     }
@@ -212,10 +509,40 @@ function loadRuntimeKeysFromDisk() {
   }
 }
 
-function saveRuntimeKeysToDisk() {
+function syncKeysToDotEnv(entries: Record<string, string>) {
+  try {
+    const envTarget = process.env.COPERNIC_ENV_FILE || path.join(ROOT_DIR, '.env');
+    if (!fs.existsSync(path.dirname(envTarget))) return;
+    const existingLines = fs.existsSync(envTarget)
+      ? fs.readFileSync(envTarget, 'utf-8').split(/\r?\n/)
+      : [];
+    const map = new Map<string, string>();
+    for (const line of existingLines) {
+      const m = line.match(/^([A-Z0-9_]+)\s*=\s*(.*)$/);
+      if (m) map.set(m[1], cleanKeyValue(m[2]));
+    }
+    for (const [k, v] of Object.entries(entries)) {
+      const cleaned = cleanKeyValue(v);
+      if (cleaned) {
+        map.set(k, cleaned);
+      } else {
+        map.delete(k);
+      }
+    }
+    const serialized = Array.from(map.entries())
+      .map(([k, v]) => `${k}="${v}"`)
+      .join('\n');
+    fs.writeFileSync(envTarget, serialized + '\n', 'utf-8');
+  } catch {
+    // Ignore if .env is read-only inside packaged resources
+  }
+}
+
+function saveRuntimeKeysToDisk(syncEnv = false) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(KEYS_FILE, JSON.stringify(runtimeKeys, null, 2), 'utf-8');
+    if (syncEnv) syncKeysToDotEnv(runtimeKeys);
   } catch {
     // Ignore disk write failure
   }
@@ -224,7 +551,51 @@ function saveRuntimeKeysToDisk() {
 loadRuntimeKeysFromDisk();
 
 function getKeyForEnv(envKey: string): string {
-  return (runtimeKeys[envKey] || process.env[envKey] || '').trim();
+  const val = runtimeKeys[envKey] || process.env[envKey] || '';
+  return cleanKeyValue(val);
+}
+
+function maskKey(val: string): string {
+  if (!val) return '';
+  if (val.length <= 10) return '••••';
+  return `${val.slice(0, 5)}••••${val.slice(-4)}`;
+}
+
+function getKeyWarning(envKey: string, val: string): string | undefined {
+  if (!val) return undefined;
+  if (envKey === 'GEMINI_API_KEY' && val.startsWith('AQ.')) {
+    return 'Jeton temporaire "AQ..." détecté : utilisez une clé API Google AI Studio commençant par "AIzaSy...".';
+  }
+  return undefined;
+}
+
+function ingestClientKeys(
+  clientApiKeys?: unknown,
+  singleClientKey?: unknown,
+  singleEnvKey?: string,
+) {
+  let changed = false;
+  if (clientApiKeys && typeof clientApiKeys === 'object') {
+    for (const [k, v] of Object.entries(clientApiKeys as Record<string, unknown>)) {
+      if (typeof v === 'string') {
+        const cleaned = cleanKeyValue(v);
+        if (cleaned && runtimeKeys[k] !== cleaned) {
+          runtimeKeys[k] = cleaned;
+          process.env[k] = cleaned;
+          changed = true;
+        }
+      }
+    }
+  }
+  if (singleEnvKey && typeof singleClientKey === 'string') {
+    const cleaned = cleanKeyValue(singleClientKey);
+    if (cleaned && runtimeKeys[singleEnvKey] !== cleaned) {
+      runtimeKeys[singleEnvKey] = cleaned;
+      process.env[singleEnvKey] = cleaned;
+      changed = true;
+    }
+  }
+  if (changed) saveRuntimeKeysToDisk(false);
 }
 
 function getLocalLanIp(): string {
@@ -637,6 +1008,15 @@ async function startServer() {
     return res.json({ profile, memories: updated });
   });
 
+  app.get('/api/memory/history', (_req, res) => {
+    res.json({ turns: loadConversationMemory() });
+  });
+
+  app.delete('/api/memory/history', (_req, res) => {
+    clearConversationMemory();
+    res.json({ ok: true, turns: [] });
+  });
+
   app.delete('/api/memory/:id', (req, res) => {
     const next = loadMemoriesFromDisk().filter((m) => m.id !== req.params.id);
     res.json({ ok: true, memories: saveMemoriesToDisk(next) });
@@ -749,11 +1129,61 @@ async function startServer() {
     return res.json({ ok: true, voices: saveVoicesToDisk(next) });
   });
 
+  app.get('/api/phonetics', (_req, res) => {
+    res.json({ entries: loadPhoneticsFromDisk() });
+  });
+
+  app.post('/api/phonetics', (req, res) => {
+    const { word, phoneticFr, phoneticEn, ipa, notes, lang = 'fr', category = 'custom' } = req.body || {};
+    if (!word || typeof word !== 'string' || !phoneticFr || typeof phoneticFr !== 'string') {
+      return res.status(400).json({ error: 'word et phoneticFr requis' });
+    }
+    const cleanWord = word.trim();
+    const entry: PhoneticEntry = {
+      id: `custom-${cleanWord.toLowerCase().replace(/[^a-z0-9]/g, '-')}-${Date.now().toString(36)}`,
+      word: cleanWord,
+      pattern: convertWordToRegexPattern(cleanWord),
+      phoneticFr: phoneticFr.trim(),
+      phoneticEn: (typeof phoneticEn === 'string' && phoneticEn.trim()) ? phoneticEn.trim() : phoneticFr.trim(),
+      ipa: typeof ipa === 'string' ? ipa.trim() : '',
+      notes: typeof notes === 'string' ? notes.trim() : 'Règle personnalisée',
+      category: category === 'custom' ? 'custom' : category,
+      lang: lang === 'en' || lang === 'both' ? lang : 'fr',
+      enabled: true,
+    };
+    const existing = loadPhoneticsFromDisk().filter(
+      (x) => x.word.toLowerCase() !== cleanWord.toLowerCase() || x.category !== 'custom',
+    );
+    const updated = savePhoneticsToDisk([entry, ...existing]);
+    return res.json({ entry, entries: updated });
+  });
+
+  app.delete('/api/phonetics/:id', (req, res) => {
+    const existing = loadPhoneticsFromDisk();
+    const target = existing.find((e) => e.id === req.params.id);
+    if (!target) return res.status(404).json({ error: 'Entrée phonétique introuvable' });
+    const next = existing.filter((e) => e.id !== req.params.id);
+    return res.json({ ok: true, entries: savePhoneticsToDisk(next) });
+  });
+
+  app.post('/api/phonetics/preview', (req, res) => {
+    const { text = '', lang = 'fr-FR', accentMode = 'english', offlineEnglishVoice = false } = req.body || {};
+    const customEntries = loadPhoneticsFromDisk().filter((x) => x.category === 'custom');
+    const normalized = prepareSpeechText(String(text), String(lang), {
+      forNeuralEnglishAccent: accentMode === 'english' && String(lang).toLowerCase().startsWith('fr') && !offlineEnglishVoice,
+      forEnglishVoiceReadingFrench: Boolean(offlineEnglishVoice),
+      customEntries,
+    });
+    return res.json({ original: text, normalized });
+  });
+
   app.post('/api/tts', async (req, res) => {
-    const { text, voiceId, prebuiltVoice, lang } = req.body || {};
+    const { text, voiceId, prebuiltVoice, lang, accentMode: rawAccent, clientApiKeys } = req.body || {};
     if (!text || typeof text !== 'string') {
       return res.status(400).json({ ok: false, error: 'Texte requis' });
     }
+    ingestClientKeys(clientApiKeys);
+
     const voiceProfile = voiceId ? loadVoicesFromDisk().find((v) => v.id === voiceId) : undefined;
     const allowedVoices: GeminiPrebuiltVoice[] = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr', 'Orus'];
     const selectedPrebuilt: GeminiPrebuiltVoice =
@@ -761,25 +1191,31 @@ async function startServer() {
       (allowedVoices.includes(prebuiltVoice) ? prebuiltVoice : 'Charon');
 
     const targetLang = typeof lang === 'string' && lang.trim() ? lang.trim() : 'fr-FR';
-    const spokenText = normalizeTextForSpeech(text, targetLang) || text;
-    const pronunciationGuidance = targetLang.toLowerCase().startsWith('en')
-      ? 'Pronounce technical acronyms, file extensions, and non-literal words naturally and clearly.'
-      : 'Speak natural French at a calm, unhurried pace, honoring phonetic spellings for technical terms and non-literal words.';
+    const accentMode: AccentMode = rawAccent === 'native' ? 'native' : 'english';
+    const useNeuralEnglishAccent = accentMode === 'english' && targetLang.toLowerCase().startsWith('fr');
 
-    const defaultMaleStyle = targetLang.toLowerCase().startsWith('en')
-      ? `Calm, deep, composed, unhurried male voice with warm authority and a steady, measured pace. ${pronunciationGuidance}`
-      : `Calm, deep, composed, unhurried male voice speaking natural French with warm authority and steady slow-medium pace. ${pronunciationGuidance}`;
-
-    const finalStyle = voiceProfile?.stylePrompt
-      ? `${voiceProfile.stylePrompt}. ${pronunciationGuidance}`
-      : defaultMaleStyle;
+    const customPhonetics = loadPhoneticsFromDisk().filter((x) => x.category === 'custom');
+    const spokenText =
+      prepareSpeechText(text, targetLang, {
+        forNeuralEnglishAccent: useNeuralEnglishAccent,
+        customEntries: customPhonetics,
+      }) || text;
+    const finalStyle = buildNeuralTtsStylePrompt(targetLang, accentMode, voiceProfile?.stylePrompt);
 
     const geminiKey = getKeyForEnv('GEMINI_API_KEY');
-    if (!geminiKey) {
-      return res.json({ ok: false, fallback: true, error: 'GEMINI_API_KEY manquante pour TTS neural' });
+    if (!geminiKey || geminiKey.startsWith('AQ.')) {
+      return res.json({
+        ok: false,
+        fallback: true,
+        noKey: true,
+        error: 'Clé Gemini AIzaSy manquante pour TTS neural — bascule instantanée vers synthèse locale.',
+      });
     }
     try {
       const ai = new GoogleGenAI({ apiKey: geminiKey });
+      const ttsPromptText = useNeuralEnglishAccent
+        ? `[Speak in French with a refined British English accent] ${spokenText}`
+        : spokenText;
       const response = await ai.models.generateContent({
         model: 'gemini-3.8-flash-tts',
         contents: [
@@ -787,7 +1223,7 @@ async function startServer() {
             role: 'user',
             parts: [
               {
-                text: spokenText,
+                text: ttsPromptText,
                 speechMetadata: { style: finalStyle },
               },
             ],
@@ -806,20 +1242,27 @@ async function startServer() {
       if (!base64Audio) {
         return res.json({ ok: false, fallback: true, error: 'Aucun flux audio renvoyé' });
       }
-      return res.json({ ok: true, audioBase64: base64Audio, mimeType: 'audio/wav', voiceUsed: selectedPrebuilt });
+      return res.json({
+        ok: true,
+        audioBase64: base64Audio,
+        mimeType: 'audio/wav',
+        voiceUsed: selectedPrebuilt,
+        accentMode,
+      });
     } catch (err) {
       return res.json({ ok: false, fallback: true, error: (err as Error).message });
     }
   });
 
   app.post('/api/stt', async (req, res) => {
-    const { base64Data, mimeType, lang } = req.body || {};
+    const { base64Data, mimeType, lang, clientApiKeys } = req.body || {};
     if (!base64Data || typeof base64Data !== 'string') {
       return res.status(400).json({ ok: false, error: 'Audio base64 requis' });
     }
+    ingestClientKeys(clientApiKeys);
     const geminiKey = getKeyForEnv('GEMINI_API_KEY');
-    if (!geminiKey) {
-      return res.json({ ok: false, fallback: true, error: 'GEMINI_API_KEY manquante pour transcription vocale' });
+    if (!geminiKey || geminiKey.startsWith('AQ.')) {
+      return res.json({ ok: false, fallback: true, error: 'GEMINI_API_KEY AIzaSy requise pour STT cloud' });
     }
     const targetLang = typeof lang === 'string' && lang.trim() ? lang.trim() : 'fr-FR';
     const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
@@ -861,10 +1304,15 @@ async function startServer() {
   });
 
   app.get('/api/providers', (_req, res) => {
-    const providers = Object.values(MULTI_API_PROVIDERS).map((p) => ({
-      ...p,
-      configured: Boolean(getKeyForEnv(p.envKey)),
-    }));
+    const providers = Object.values(MULTI_API_PROVIDERS).map((p) => {
+      const val = getKeyForEnv(p.envKey);
+      return {
+        ...p,
+        configured: Boolean(val),
+        maskedKey: maskKey(val),
+        keyWarning: getKeyWarning(p.envKey, val),
+      };
+    });
     res.json({ providers });
   });
 
@@ -873,19 +1321,27 @@ async function startServer() {
     if (keys && typeof keys === 'object') {
       for (const [k, v] of Object.entries(keys)) {
         if (typeof v === 'string') {
-          if (v.trim()) {
-            runtimeKeys[k] = v.trim();
+          const cleaned = cleanKeyValue(v);
+          if (cleaned) {
+            runtimeKeys[k] = cleaned;
+            process.env[k] = cleaned;
           } else {
             delete runtimeKeys[k];
+            delete process.env[k];
           }
         }
       }
-      saveRuntimeKeysToDisk();
+      saveRuntimeKeysToDisk(true);
     }
-    const providers = Object.values(MULTI_API_PROVIDERS).map((p) => ({
-      ...p,
-      configured: Boolean(getKeyForEnv(p.envKey)),
-    }));
+    const providers = Object.values(MULTI_API_PROVIDERS).map((p) => {
+      const val = getKeyForEnv(p.envKey);
+      return {
+        ...p,
+        configured: Boolean(val),
+        maskedKey: maskKey(val),
+        keyWarning: getKeyWarning(p.envKey, val),
+      };
+    });
     res.json({ ok: true, providers });
   });
 
@@ -893,12 +1349,24 @@ async function startServer() {
     const { provider, apiKey, baseUrl } = req.body || {};
     const cfg = MULTI_API_PROVIDERS[provider as ProviderId];
     if (!cfg) return res.status(400).json({ ok: false, error: 'Fournisseur inconnu' });
-    const key = String(apiKey || getKeyForEnv(cfg.envKey) || '').trim();
+    const key = cleanKeyValue(String(apiKey || getKeyForEnv(cfg.envKey) || ''));
     if (!key) {
-      return res.json({ ok: false, error: `Cle ${cfg.envKey} manquante.` });
+      return res.json({ ok: false, error: `Clé ${cfg.envKey} manquante.` });
+    }
+    // Persist valid-looking tested key right away so users don't forget to hit Save
+    if (apiKey && typeof apiKey === 'string' && apiKey.trim()) {
+      runtimeKeys[cfg.envKey] = key;
+      process.env[cfg.envKey] = key;
+      saveRuntimeKeysToDisk(true);
     }
     try {
       if (provider === 'google') {
+        if (key.startsWith('AQ.')) {
+          return res.json({
+            ok: false,
+            error: 'Jeton "AQ..." invalide pour Gemini API. Utilisez une clé "AIzaSy..." depuis aistudio.google.com/apikey.',
+          });
+        }
         const ai = new GoogleGenAI({ apiKey: key });
         const resp = await ai.models.generateContent({ model: 'gemini-3.1-flash-lite', contents: 'Reponds uniquement OK.' });
         return res.json({ ok: true, latencyMs: 120, reply: resp.text?.trim() || 'OK' });
@@ -909,230 +1377,665 @@ async function startServer() {
           headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
           body: JSON.stringify({ model: 'claude-3-5-haiku-20241022', max_tokens: 8, messages: [{ role: 'user', content: 'OK' }] }),
         });
-        return res.json({ ok: r.ok, status: r.status });
+        const body = (await r.json().catch(() => ({}))) as { error?: { message?: string } };
+        return res.json({ ok: r.ok, status: r.status, error: r.ok ? undefined : body.error?.message || `HTTP ${r.status}` });
+      }
+      if (provider === 'openrouter') {
+        const r = await fetch(`${cfg.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'deepseek/deepseek-chat',
+            max_tokens: 8,
+            messages: [{ role: 'user', content: 'Say OK' }],
+          }),
+        });
+        const body = (await r.json().catch(() => ({}))) as {
+          choices?: Array<{ message?: { content?: string } }>;
+          error?: { message?: string };
+        };
+        return res.json({
+          ok: r.ok,
+          status: r.status,
+          reply: body.choices?.[0]?.message?.content?.trim() || 'OK',
+          error: r.ok ? undefined : body.error?.message || `HTTP ${r.status}`,
+        });
       }
       const url = String(baseUrl || cfg.baseUrl).replace(/\/$/, '');
       const r = await fetch(`${url}/models`, {
         headers: { Authorization: `Bearer ${key}` },
       });
-      return res.json({ ok: r.ok, status: r.status });
+      return res.json({ ok: r.ok, status: r.status, error: r.ok ? undefined : `HTTP ${r.status}` });
     } catch (err) {
       return res.json({ ok: false, error: (err as Error).message });
     }
   });
 
-  app.post('/api/chat', async (req, res) => {
-    const { prompt, provider, model, lockedAgentId, preferences, memories, skills, mcps, clientApiKey } = req.body || {};
+  interface PreparedChatContext {
+    userTitle: string;
+    routedAgent: ReturnType<typeof routePromptToAgent>;
+    activeProvider: ProviderId;
+    activeModel: string;
+    sysPrompt: string;
+    hostTelemetry: ReturnType<typeof sampleHostTelemetry>;
+    askedAboutTelemetry: boolean;
+    useWebSearch: boolean;
+    webSearchContext: string;
+    sources: Array<{ title: string; url: string }>;
+    actionLogs: string[];
+    historyMessages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  }
+
+  async function prepareChatContext(body: Record<string, unknown>): Promise<PreparedChatContext> {
+    const prompt = String(body.prompt || '');
+    const prefs = (body.preferences || {}) as Partial<CopernicPreferences>;
+    const userTitle = (prefs.userTitle || 'Patron').trim();
+    const diskAgents = loadAgentsFromDisk();
+    const routedAgent = routePromptToAgent(
+      prompt,
+      diskAgents,
+      typeof body.lockedAgentId === 'string' ? body.lockedAgentId : null,
+    );
+    const activeProvider = ((body.provider as ProviderId) || routedAgent?.provider || 'google') as ProviderId;
+    const rawModel = String(body.model || routedAgent?.model || MULTI_API_PROVIDERS[activeProvider].models[0]);
+    const activeModel = rawModel === 'gemini-2.5-flash' ? 'gemini-3.1-flash-lite' : rawModel;
+    const cfg = MULTI_API_PROVIDERS[activeProvider] || MULTI_API_PROVIDERS.google;
+
+    ingestClientKeys(body.clientApiKeys, body.clientApiKey, cfg.envKey);
+
+    const diskExtensions = loadExtensionsFromDisk();
+    const activeMemories = Array.isArray(body.memories)
+      ? (body.memories as ImportedMemoryProfile[])
+      : loadMemoriesFromDisk();
+    const activeSkills = Array.isArray(body.skills) ? (body.skills as CopernicSkill[]) : diskExtensions.skills;
+    const activeMcps = Array.isArray(body.mcps) ? (body.mcps as McpServerConfig[]) : diskExtensions.mcpServers;
+
+    const hostTelemetry = sampleHostTelemetry();
+    const askedAboutTelemetry =
+      /\b(cpu|ram|gpu|batterie|disque|temp[eé]rature|t[eé]l[eé]m[eé]trie|mat[eé]riel|statut\s+syst[eè]me|etat\s+syst[eè]me|état\s+syst[eè]me)\b/i.test(
+        prompt,
+      );
+
+    // Run live web search + device/webhook check in parallel so first-token latency stays minimal
+    const useWebSearch = shouldTriggerWebSearch(prompt);
+    const [webSearch, actionResult] = await Promise.all([
+      useWebSearch ? searchWebLive(prompt) : Promise.resolve({ context: '', sources: [] }),
+      executeRequestedLocalOrServiceAction(prompt, diskExtensions),
+    ]);
+
+    // Merge recent episodic conversation memory (disk + client turns)
+    const diskTurns = loadConversationMemory().slice(-8);
+    const clientHistory = Array.isArray(body.history)
+      ? (body.history as Array<{ role?: string; text?: string }>)
+          .filter((h) => h && typeof h.text === 'string' && h.text.trim())
+          .slice(-8)
+          .map((h) => ({
+            role: (h.role === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
+            content: String(h.text).slice(0, 800),
+          }))
+      : [];
+    const historyMessages =
+      clientHistory.length > 0
+        ? clientHistory
+        : diskTurns.map((t) => ({ role: t.role, content: t.text }));
+
+    const recentConversationContext =
+      historyMessages.length > 0
+        ? historyMessages
+            .slice(-6)
+            .map((t) => `${t.role === 'user' ? userTitle : 'Copernic'}: ${t.content.slice(0, 280)}`)
+            .join('\n')
+        : '';
+
+    const baseSys = routedAgent?.system_prompt || 'Tu es Copernic, assistant personnel Windows concis.';
+    const sysPrompt =
+      buildPersonalizedSystemPrompt(baseSys, prefs, activeMemories, activeSkills, activeMcps, [], {
+        webSearchContext: webSearch.context || undefined,
+        recentConversationContext: recentConversationContext || undefined,
+        deviceCapabilitiesContext: actionResult.summary || undefined,
+      }) +
+      (askedAboutTelemetry
+        ? `\n\nDonnées télémétriques demandées par ${userTitle} : CPU ${hostTelemetry.cpu.percent}%, RAM ${hostTelemetry.ram.used_gb}/${hostTelemetry.ram.total_gb} Go.`
+        : '');
+
+    return {
+      userTitle,
+      routedAgent,
+      activeProvider,
+      activeModel,
+      sysPrompt,
+      hostTelemetry,
+      askedAboutTelemetry,
+      useWebSearch,
+      webSearchContext: webSearch.context,
+      sources: webSearch.sources,
+      actionLogs: actionResult.logs,
+      historyMessages,
+    };
+  }
+
+  function buildFallbackChain(activeProvider: ProviderId, activeModel: string) {
+    const fallbackChain: Array<{ provider: ProviderId; model: string }> = [
+      { provider: activeProvider, model: activeModel },
+    ];
+    const defaultFallbackModels: Record<ProviderId, string> = {
+      google: 'gemini-4-hydrogen',
+      openrouter: 'deepseek/deepseek-chat',
+      openai: 'gpt-4o-mini',
+      anthropic: 'claude-3-5-haiku-20241022',
+      opencode: 'opencode/claude-3.7-sonnet',
+    };
+    (['google', 'openrouter', 'openai', 'anthropic', 'opencode'] as ProviderId[]).forEach((p) => {
+      if (p !== activeProvider) {
+        fallbackChain.push({ provider: p, model: defaultFallbackModels[p] });
+      }
+    });
+    return fallbackChain;
+  }
+
+  app.post('/api/chat/stream', async (req, res) => {
+    const prompt = req.body?.prompt;
     if (!prompt || typeof prompt !== 'string') {
       return res.status(400).json({ error: 'Prompt requis' });
     }
 
-    const prefs = (preferences || {}) as Partial<CopernicPreferences>;
-    const userTitle = (prefs.userTitle || 'Patron').trim();
-    const diskAgents = loadAgentsFromDisk();
-    const routedAgent = routePromptToAgent(prompt, diskAgents, lockedAgentId);
-    const activeProvider = (provider || routedAgent?.provider || 'google') as ProviderId;
-    const rawModel = model || routedAgent?.model || MULTI_API_PROVIDERS[activeProvider].models[0];
-    const activeModel = rawModel === 'gemini-2.5-flash' ? 'gemini-3.1-flash-lite' : rawModel;
-    const cfg = MULTI_API_PROVIDERS[activeProvider] || MULTI_API_PROVIDERS.google;
-    let apiKey = getKeyForEnv(cfg.envKey);
-    if (!apiKey && typeof clientApiKey === 'string' && clientApiKey.trim()) {
-      apiKey = clientApiKey.trim();
-      runtimeKeys[cfg.envKey] = apiKey;
-      saveRuntimeKeysToDisk();
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (event: string, payload: unknown) => {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+      const ctx = await prepareChatContext(req.body || {});
+      const agentName = ctx.routedAgent?.name || 'orchestrator-core';
+      const agentId = ctx.routedAgent?.id || 'orchestrator-core';
+
+      if (prompt.trim().toLowerCase().startsWith('/opencode')) {
+        const task = prompt.replace(/^\/opencode\s*/i, '').trim() || 'Inspect workspace';
+        const reply = `${ctx.userTitle}, le pont CLI OpenCode a exécuté la tâche : "${task}".`;
+        sendEvent('meta', {
+          agentId,
+          agent: agentName,
+          provider: 'opencode-cli',
+          model: 'opencode run',
+          sources: ctx.sources,
+          cliLogs: [
+            `$ opencode run "${task}"`,
+            '[opencode] Analyse du dépôt copernic-ai en cours...',
+            `[opencode] Tâche planifiée pour ${ctx.userTitle} (${os.hostname()}).`,
+          ],
+        });
+        sendEvent('delta', { text: reply });
+        appendConversationTurn('user', prompt, agentName);
+        appendConversationTurn('assistant', reply, agentName);
+        sendEvent('done', { fullText: reply, provider: 'opencode-cli', model: 'opencode run', sources: ctx.sources });
+        return res.end();
+      }
+
+      const fallbackChain = buildFallbackChain(ctx.activeProvider, ctx.activeModel);
+      const errors: string[] = [];
+
+      for (const candidate of fallbackChain) {
+        const candidateCfg = MULTI_API_PROVIDERS[candidate.provider];
+        const candidateKey = getKeyForEnv(candidateCfg.envKey);
+        if (!candidateKey) continue;
+
+        try {
+          if (candidate.provider === 'google') {
+            if (candidateKey.startsWith('AQ.')) {
+              throw new Error('Clé GEMINI_API_KEY invalide (jeton AQ... non supporté par Google AI Studio).');
+            }
+            const ai = new GoogleGenAI({
+              apiKey: candidateKey,
+              httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+            });
+            const usedModel = candidate.model || 'gemini-4-hydrogen';
+            const config: Record<string, unknown> = {
+              systemInstruction: ctx.sysPrompt,
+            };
+            if (usedModel.startsWith('gemini-4')) {
+              config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+            }
+            if (ctx.useWebSearch) {
+              config.tools = [{ googleSearch: {} }];
+            }
+
+            const stream = await ai.models.generateContentStream({
+              model: usedModel,
+              contents: prompt,
+              config,
+            });
+
+            let metaSent = false;
+            let fullText = '';
+            const mergedSources = [...ctx.sources];
+
+            for await (const chunk of stream) {
+              const gChunks = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks as
+                | Array<{ web?: { uri?: string; title?: string } }>
+                | undefined;
+              if (Array.isArray(gChunks)) {
+                for (const gc of gChunks) {
+                  if (gc.web?.uri && !mergedSources.some((s) => s.url === gc.web?.uri)) {
+                    mergedSources.push({ title: gc.web.title || gc.web.uri, url: gc.web.uri });
+                  }
+                }
+              }
+              const delta = chunk.text || '';
+              if (!metaSent) {
+                metaSent = true;
+                sendEvent('meta', {
+                  agentId,
+                  agent: agentName,
+                  provider: 'google',
+                  model: usedModel,
+                  sources: mergedSources,
+                  cliLogs: ctx.actionLogs,
+                });
+              }
+              if (delta) {
+                fullText += delta;
+                sendEvent('delta', { text: delta });
+              }
+            }
+
+            if (fullText.trim()) {
+              appendConversationTurn('user', prompt, agentName);
+              appendConversationTurn('assistant', fullText, agentName);
+              sendEvent('done', {
+                fullText,
+                provider: 'google',
+                model: usedModel,
+                sources: mergedSources,
+                cliLogs: ctx.actionLogs,
+              });
+              return res.end();
+            }
+            continue;
+          }
+
+          if (candidate.provider === 'anthropic') {
+            const r = await fetch(`${candidateCfg.baseUrl}/messages`, {
+              method: 'POST',
+              signal: AbortSignal.timeout(15000),
+              headers: {
+                'x-api-key': candidateKey,
+                'anthropic-version': '2023-06-01',
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({
+                model: candidate.model,
+                max_tokens: 600,
+                stream: true,
+                system: ctx.sysPrompt,
+                messages: [
+                  ...ctx.historyMessages.slice(-4),
+                  {
+                    role: 'user',
+                    content: ctx.webSearchContext
+                      ? `[Résultats de recherche Web en direct déjà récupérés par Copernic — utilise-les pour répondre directement sans dire que tu n'as pas accès à Internet]\n${ctx.webSearchContext}\n\nDemande de ${ctx.userTitle} : ${prompt}`
+                      : prompt,
+                  },
+                ],
+              }),
+            });
+            if (!r.ok || !r.body) {
+              const errData = (await r.json().catch(() => ({}))) as { error?: { message?: string } };
+              throw new Error(errData.error?.message || `HTTP ${r.status}`);
+            }
+
+            sendEvent('meta', {
+              agentId,
+              agent: agentName,
+              provider: 'anthropic',
+              model: candidate.model,
+              sources: ctx.sources,
+              cliLogs: ctx.actionLogs,
+            });
+            const reader = r.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let fullText = '';
+
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split('\n');
+              buffer = lines.pop() || '';
+              for (const line of lines) {
+                if (!line.startsWith('data:')) continue;
+                const jsonStr = line.slice(5).trim();
+                if (!jsonStr || jsonStr === '[DONE]') continue;
+                try {
+                  const evt = JSON.parse(jsonStr) as { type?: string; delta?: { text?: string } };
+                  const delta = evt.delta?.text || '';
+                  if (delta) {
+                    fullText += delta;
+                    sendEvent('delta', { text: delta });
+                  }
+                } catch {
+                  // ignore partial line
+                }
+              }
+            }
+            if (fullText.trim()) {
+              appendConversationTurn('user', prompt, agentName);
+              appendConversationTurn('assistant', fullText, agentName);
+              sendEvent('done', {
+                fullText,
+                provider: 'anthropic',
+                model: candidate.model,
+                sources: ctx.sources,
+                cliLogs: ctx.actionLogs,
+              });
+              return res.end();
+            }
+            continue;
+          }
+
+          // OpenRouter / OpenAI / OpenCode compatible SSE streaming
+          const r = await fetch(`${candidateCfg.baseUrl.replace(/\/$/, '')}/chat/completions`, {
+            method: 'POST',
+            signal: AbortSignal.timeout(15000),
+            headers: {
+              Authorization: `Bearer ${candidateKey}`,
+              'Content-Type': 'application/json',
+              ...(candidate.provider === 'openrouter'
+                ? { 'HTTP-Referer': 'https://copernic.local', 'X-Title': 'Copernic AI' }
+                : {}),
+            },
+            body: JSON.stringify({
+              model: candidate.model,
+              max_tokens: 600,
+              stream: true,
+              messages: [
+                { role: 'system', content: ctx.sysPrompt },
+                ...ctx.historyMessages.slice(-4),
+                {
+                  role: 'user',
+                  content: ctx.webSearchContext
+                    ? `[Résultats de recherche Web en direct déjà récupérés par Copernic — utilise-les pour répondre directement sans dire que tu n'as pas accès à Internet]\n${ctx.webSearchContext}\n\nDemande de ${ctx.userTitle} : ${prompt}`
+                    : prompt,
+                },
+              ],
+            }),
+          });
+          if (!r.ok || !r.body) {
+            const errData = (await r.json().catch(() => ({}))) as { error?: { message?: string } };
+            throw new Error(errData.error?.message || `HTTP ${r.status}`);
+          }
+
+          sendEvent('meta', {
+            agentId,
+            agent: agentName,
+            provider: candidate.provider,
+            model: candidate.model,
+            sources: ctx.sources,
+            cliLogs: ctx.actionLogs,
+          });
+
+          const reader = r.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let fullText = '';
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed.startsWith('data:')) continue;
+              const payloadStr = trimmed.slice(5).trim();
+              if (!payloadStr || payloadStr === '[DONE]') continue;
+              try {
+                const parsed = JSON.parse(payloadStr) as {
+                  choices?: Array<{ delta?: { content?: string } }>;
+                };
+                const delta = parsed.choices?.[0]?.delta?.content || '';
+                if (delta) {
+                  fullText += delta;
+                  sendEvent('delta', { text: delta });
+                }
+              } catch {
+                // ignore malformed chunk
+              }
+            }
+          }
+
+          if (fullText.trim()) {
+            appendConversationTurn('user', prompt, agentName);
+            appendConversationTurn('assistant', fullText, agentName);
+            sendEvent('done', {
+              fullText,
+              provider: candidate.provider,
+              model: candidate.model,
+              sources: ctx.sources,
+              cliLogs: ctx.actionLogs,
+            });
+            return res.end();
+          }
+        } catch (err) {
+          errors.push(`${candidateCfg.label}: ${(err as Error).message}`);
+        }
+      }
+
+      const telemetryClause = ctx.askedAboutTelemetry
+        ? ` État hôte : CPU ${ctx.hostTelemetry.cpu.percent}%, RAM ${ctx.hostTelemetry.ram.used_gb}/${ctx.hostTelemetry.ram.total_gb} Go.`
+        : '';
+      const detailMsg =
+        errors.length > 0
+          ? `Aucun fournisseur actif n'a abouti (${errors[0]}). Vérifiez vos clés dans Paramètres > API & Modèles.`
+          : `Configurez une clé API valide (ex: GEMINI_API_KEY commençant par AIzaSy... ou OPENROUTER_API_KEY) dans Paramètres > API & Modèles.`;
+      const fallbackText = `${ctx.userTitle}, bien reçu.${telemetryClause} ${detailMsg}`;
+      sendEvent('meta', {
+        agentId,
+        agent: agentName,
+        provider: ctx.activeProvider,
+        model: ctx.activeModel,
+        sources: ctx.sources,
+        cliLogs: ctx.actionLogs,
+      });
+      sendEvent('delta', { text: fallbackText });
+      sendEvent('done', {
+        fullText: fallbackText,
+        provider: ctx.activeProvider,
+        model: ctx.activeModel,
+        sources: ctx.sources,
+        cliLogs: ctx.actionLogs,
+        simulated: true,
+      });
+      return res.end();
+    } catch (err) {
+      sendEvent('error', { error: (err as Error).message });
+      return res.end();
+    }
+  });
+
+  app.post('/api/chat', async (req, res) => {
+    const prompt = req.body?.prompt;
+    if (!prompt || typeof prompt !== 'string') {
+      return res.status(400).json({ error: 'Prompt requis' });
     }
 
-    const diskExtensions = loadExtensionsFromDisk();
-    const activeMemories = Array.isArray(memories) ? (memories as ImportedMemoryProfile[]) : loadMemoriesFromDisk();
-    const activeSkills = Array.isArray(skills) ? (skills as CopernicSkill[]) : diskExtensions.skills;
-    const activeMcps = Array.isArray(mcps) ? (mcps as McpServerConfig[]) : diskExtensions.mcpServers;
+    const ctx = await prepareChatContext(req.body || {});
+    const agentName = ctx.routedAgent?.name || 'orchestrator-core';
+    const agentId = ctx.routedAgent?.id || 'orchestrator-core';
 
     if (prompt.trim().toLowerCase().startsWith('/opencode')) {
       const task = prompt.replace(/^\/opencode\s*/i, '').trim() || 'Inspect workspace';
+      const text = `${ctx.userTitle}, le pont CLI OpenCode a exécuté la tâche : "${task}".`;
+      appendConversationTurn('user', prompt, agentName);
+      appendConversationTurn('assistant', text, agentName);
       return res.json({
-        agentId: routedAgent?.id || 'opencode-architect',
-        agent: routedAgent?.name || 'opencode-architect',
+        agentId,
+        agent: agentName,
         provider: 'opencode-cli',
         model: 'opencode run',
+        sources: ctx.sources,
         cliLogs: [
           `$ opencode run "${task}"`,
           '[opencode] Analyse du dépôt copernic-ai en cours...',
           '[opencode] Indexation /backend, /desktop-hud, /android-app, /agents',
-          `[opencode] Tâche planifiée pour ${userTitle} (${os.hostname()}).`,
+          `[opencode] Tâche planifiée pour ${ctx.userTitle} (${os.hostname()}).`,
         ],
-        text: `${userTitle}, le pont CLI OpenCode a exécuté la tâche : "${task}".`,
+        text,
       });
     }
 
-    const hostTelemetry = sampleHostTelemetry();
-    const telemetryAlerts = evaluateTelemetryAlerts(hostTelemetry);
-    const askedAboutTelemetry = /\b(cpu|ram|gpu|batterie|disque|temp[eé]rature|t[eé]l[eé]m[eé]trie|mat[eé]riel|statut\s+syst[eè]me|etat\s+syst[eè]me|état\s+syst[eè]me)\b/i.test(
-      prompt,
-    );
-
-    if (!apiKey) {
-      const telemetryClause =
-        askedAboutTelemetry
-          ? ` État hôte : CPU ${hostTelemetry.cpu.percent}%, RAM ${hostTelemetry.ram.used_gb}/${hostTelemetry.ram.total_gb} Go.`
-          : '';
-      return res.json({
-        agentId: routedAgent?.id || 'orchestrator-core',
-        agent: routedAgent?.name || 'orchestrator-core',
-        provider: activeProvider,
-        model: activeModel,
-        simulated: true,
-        text: `${userTitle}, requête routée vers ${routedAgent?.name || 'Copernic'} (${activeProvider} · ${activeModel}).${telemetryClause} Configurez ${cfg.envKey} dans Paramètres > API & Modèles pour activer les réponses LLM complètes.`,
-      });
-    }
-
-    try {
-      const baseSys = routedAgent?.system_prompt || 'Tu es Copernic, assistant personnel Windows concis.';
-      const sysPrompt = buildPersonalizedSystemPrompt(
-        baseSys,
-        prefs,
-        activeMemories,
-        activeSkills,
-        activeMcps,
-        telemetryAlerts,
-      );
-      if (activeProvider === 'google') {
-        let respText = '';
-        let googleError: Error | null = null;
-        try {
-          const ai = new GoogleGenAI({ apiKey });
-          let usedModel = activeModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : activeModel;
-          try {
-            const resp = await ai.models.generateContent({
-              model: usedModel,
-              contents: prompt,
-              config: { systemInstruction: sysPrompt },
-            });
-            respText = resp.text || '';
-          } catch {
-            usedModel = 'gemini-4-hydrogen';
-            const resp = await ai.models.generateContent({
-              model: usedModel,
-              contents: prompt,
-              config: { systemInstruction: sysPrompt },
-            });
-            respText = resp.text || '';
-          }
-        } catch (gErr) {
-          googleError = gErr as Error;
+    const executeCompletion = async (
+      targetProvider: ProviderId,
+      targetModel: string,
+      key: string,
+    ): Promise<{ provider: ProviderId; model: string; text: string; sources: Array<{ title: string; url: string }> }> => {
+      const targetCfg = MULTI_API_PROVIDERS[targetProvider];
+      if (targetProvider === 'google') {
+        if (key.startsWith('AQ.')) {
+          throw new Error('Clé GEMINI_API_KEY invalide (jeton AQ... non supporté par Google AI Studio).');
         }
-
-        if (respText) {
-          return res.json({
-            agentId: routedAgent?.id || 'orchestrator-core',
-            agent: routedAgent?.name || 'orchestrator-core',
-            provider: activeProvider,
-            model: activeModel,
-            text: respText,
-          });
+        const ai = new GoogleGenAI({
+          apiKey: key,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const usedModel = targetModel || 'gemini-4-hydrogen';
+        const config: Record<string, unknown> = { systemInstruction: ctx.sysPrompt };
+        if (usedModel.startsWith('gemini-4')) {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
         }
-
-        // Automatic Failover: if Gemini failed (e.g. invalid key 'AQ...'), check OpenRouter key!
-        const openrouterKey = getKeyForEnv('OPENROUTER_API_KEY');
-        if (openrouterKey) {
-          try {
-            const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${openrouterKey}`, 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                model: 'deepseek/deepseek-chat',
-                max_tokens: 1024,
-                messages: [
-                  { role: 'system', content: sysPrompt },
-                  { role: 'user', content: prompt },
-                ],
-              }),
-            });
-            const orData = (await orRes.json()) as { choices?: Array<{ message?: { content?: string } }>; error?: { message?: string } };
-            const orReply = orData.choices?.[0]?.message?.content;
-            if (orReply) {
-              const note = apiKey.startsWith('AQ.')
-                ? `\n\n*(Note : Votre clé GEMINI_API_KEY commence par "AQ..." au lieu de "AIzaSy...". Copernic a basculé automatiquement sur votre clé OpenRouter pour vous répondre sans interruption.)*`
-                : '';
-              return res.json({
-                agentId: routedAgent?.id || 'orchestrator-core',
-                agent: routedAgent?.name || 'orchestrator-core',
-                provider: 'openrouter',
-                model: 'deepseek/deepseek-chat',
-                text: `${orReply}${note}`,
-              });
+        if (ctx.useWebSearch) {
+          config.tools = [{ googleSearch: {} }];
+        }
+        const resp = await ai.models.generateContent({
+          model: usedModel,
+          contents: prompt,
+          config,
+        });
+        const mergedSources = [...ctx.sources];
+        const gChunks = resp.candidates?.[0]?.groundingMetadata?.groundingChunks as
+          | Array<{ web?: { uri?: string; title?: string } }>
+          | undefined;
+        if (Array.isArray(gChunks)) {
+          for (const gc of gChunks) {
+            if (gc.web?.uri && !mergedSources.some((s) => s.url === gc.web?.uri)) {
+              mergedSources.push({ title: gc.web.title || gc.web.uri, url: gc.web.uri });
             }
-          } catch {
-            // continue
           }
         }
-
-        if (googleError) {
-          const errMsg = googleError.message || '';
-          if (errMsg.includes('API key not valid') || errMsg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') || apiKey.startsWith('AQ.')) {
-            return res.json({
-              agentId: routedAgent?.id || 'orchestrator-core',
-              agent: routedAgent?.name || 'orchestrator-core',
-              provider: activeProvider,
-              model: activeModel,
-              text: `${userTitle}, votre clé GEMINI_API_KEY actuelle commence par "${apiKey.slice(0, 5)}...". C'est un jeton d'accès temporaire et non une clé API Google AI Studio valide. Une véritable clé Gemini commence par "AIzaSy..." (obtenue gratuitement en 1 clic sur https://aistudio.google.com/apikey). Vos clés OpenAI et Anthropic n'ont plus de crédits disponibles. Veuillez coller votre clé AIzaSy... dans Paramètres > API & Modèles.`,
-            });
-          }
-          throw googleError;
-        }
+        return { provider: 'google', model: usedModel, text: resp.text || '', sources: mergedSources };
       }
-
-      if (activeProvider === 'anthropic') {
-        const r = await fetch(`${cfg.baseUrl}/messages`, {
+      if (targetProvider === 'anthropic') {
+        const r = await fetch(`${targetCfg.baseUrl}/messages`, {
           method: 'POST',
-          headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+          headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
           body: JSON.stringify({
-            model: activeModel,
+            model: targetModel,
             max_tokens: 1024,
-            system: sysPrompt,
-            messages: [{ role: 'user', content: prompt }],
+            system: ctx.sysPrompt,
+            messages: [
+              ...ctx.historyMessages.slice(-4),
+              {
+                role: 'user',
+                content: ctx.webSearchContext
+                  ? `[Résultats de recherche Web en direct déjà récupérés par Copernic — utilise-les pour répondre directement sans dire que tu n'as pas accès à Internet]\n${ctx.webSearchContext}\n\nDemande de ${ctx.userTitle} : ${prompt}`
+                  : prompt,
+              },
+            ],
           }),
         });
         const data = (await r.json()) as { content?: Array<{ text?: string }>; error?: { message?: string } };
         if (!r.ok) throw new Error(data.error?.message || `HTTP ${r.status}`);
-        return res.json({
-          agentId: routedAgent?.id || 'orchestrator-core',
-          agent: routedAgent?.name || 'orchestrator-core',
-          provider: activeProvider,
-          model: activeModel,
+        return {
+          provider: 'anthropic',
+          model: targetModel,
           text: (data.content || []).map((c) => c.text || '').join(''),
-        });
+          sources: ctx.sources,
+        };
       }
-
-      const r = await fetch(`${cfg.baseUrl.replace(/\/$/, '')}/chat/completions`, {
+      const r = await fetch(`${targetCfg.baseUrl.replace(/\/$/, '')}/chat/completions`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        headers: {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          ...(targetProvider === 'openrouter'
+            ? { 'HTTP-Referer': 'https://copernic.local', 'X-Title': 'Copernic AI' }
+            : {}),
+        },
         body: JSON.stringify({
-          model: activeModel,
+          model: targetModel,
           max_tokens: 1024,
           messages: [
-            { role: 'system', content: sysPrompt },
-            { role: 'user', content: prompt },
+            { role: 'system', content: ctx.sysPrompt },
+            ...ctx.historyMessages.slice(-4),
+            {
+              role: 'user',
+              content: ctx.webSearchContext
+                ? `[Résultats de recherche Web en direct déjà récupérés par Copernic — utilise-les pour répondre directement sans dire que tu n'as pas accès à Internet]\n${ctx.webSearchContext}\n\nDemande de ${ctx.userTitle} : ${prompt}`
+                : prompt,
+            },
           ],
         }),
       });
       const data = (await r.json()) as { choices?: Array<{ message?: { content?: string } }>; error?: { message?: string } };
       if (!r.ok) throw new Error(data.error?.message || `HTTP ${r.status}`);
-      return res.json({
-        agentId: routedAgent?.id || 'orchestrator-core',
-        agent: routedAgent?.name || 'orchestrator-core',
-        provider: activeProvider,
-        model: activeModel,
+      return {
+        provider: targetProvider,
+        model: targetModel,
         text: data.choices?.[0]?.message?.content || '',
-      });
-    } catch (err) {
-      return res.status(502).json({
-        agentId: routedAgent?.id || 'orchestrator-core',
-        agent: routedAgent?.name || 'orchestrator-core',
-        provider: activeProvider,
-        model: activeModel,
-        error: (err as Error).message,
-      });
+        sources: ctx.sources,
+      };
+    };
+
+    const fallbackChain = buildFallbackChain(ctx.activeProvider, ctx.activeModel);
+    const errors: string[] = [];
+    for (const candidate of fallbackChain) {
+      const candidateCfg = MULTI_API_PROVIDERS[candidate.provider];
+      const candidateKey = getKeyForEnv(candidateCfg.envKey);
+      if (!candidateKey) continue;
+
+      try {
+        const result = await executeCompletion(candidate.provider, candidate.model, candidateKey);
+        if (result.text.trim()) {
+          appendConversationTurn('user', prompt, agentName);
+          appendConversationTurn('assistant', result.text, agentName);
+          return res.json({
+            agentId,
+            agent: agentName,
+            provider: result.provider,
+            model: result.model,
+            text: result.text,
+            sources: result.sources,
+            cliLogs: ctx.actionLogs,
+          });
+        }
+      } catch (err) {
+        errors.push(`${candidateCfg.label}: ${(err as Error).message}`);
+      }
     }
+
+    const telemetryClause = ctx.askedAboutTelemetry
+      ? ` État hôte : CPU ${ctx.hostTelemetry.cpu.percent}%, RAM ${ctx.hostTelemetry.ram.used_gb}/${ctx.hostTelemetry.ram.total_gb} Go.`
+      : '';
+    const detailMsg =
+      errors.length > 0
+        ? `Aucun fournisseur actif n'a abouti (${errors[0]}). Vérifiez vos clés dans Paramètres > API & Modèles.`
+        : `Configurez une clé API valide (ex: GEMINI_API_KEY commençant par AIzaSy... ou OPENROUTER_API_KEY) dans Paramètres > API & Modèles.`;
+
+    return res.json({
+      agentId,
+      agent: agentName,
+      provider: ctx.activeProvider,
+      model: ctx.activeModel,
+      simulated: true,
+      sources: ctx.sources,
+      cliLogs: ctx.actionLogs,
+      text: `${ctx.userTitle}, bien reçu.${telemetryClause} ${detailMsg}`,
+    });
   });
 
   app.get('/api/pairing/info', async (req, res) => {
@@ -1179,6 +2082,87 @@ a{display:inline-block;margin-top:16px;padding:12px 20px;background:#fff;color:#
 
   app.get('/api/monorepo/files', (_req, res) => {
     res.json({ files: collectMonorepoIndex() });
+  });
+
+  // Agent & Bot Self-Modification Bridge API (for OpenCode, Claude Code, autonomous bots)
+  const isBridgeAuthorized = (req: express.Request): boolean => {
+    const configuredToken = process.env.COPERNIC_BRIDGE_TOKEN;
+    if (configuredToken) {
+      return req.header('x-copernic-bridge-token') === configuredToken;
+    }
+    const ip = req.ip || req.socket.remoteAddress || '';
+    return ip.includes('127.0.0.1') || ip.includes('::1') || ip.includes('::ffff:127.0.0.1');
+  };
+
+  const resolveSafeWorkspacePath = (relPath: string): string | null => {
+    const cleanRel = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.includes('..')) return null;
+    const forbidden = ['.env', 'api_keys.json', 'node_modules', '.git', 'release/', 'dist/'];
+    if (forbidden.some((f) => cleanRel === f || cleanRel.includes(f))) return null;
+    const abs = path.resolve(ROOT_DIR, cleanRel);
+    if (!abs.startsWith(path.resolve(ROOT_DIR))) return null;
+    return abs;
+  };
+
+  app.get('/api/agent-bridge/manifest', (_req, res) => {
+    const manifestPath = path.join(ROOT_DIR, 'copernic.manifest.json');
+    let manifest: Record<string, unknown> = {};
+    if (fs.existsSync(manifestPath)) {
+      try {
+        manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+      } catch {
+        // ignore
+      }
+    }
+    res.json({
+      ok: true,
+      rootDir: ROOT_DIR,
+      agents: loadAgentsFromDisk().map((a) => ({ id: a.id, name: a.name, provider: a.provider, model: a.model })),
+      editableRoots: ['src/', 'agents/', 'backend/', 'desktop-hud/electron/', 'server.ts'],
+      manifest,
+    });
+  });
+
+  app.get('/api/agent-bridge/file', (req, res) => {
+    const abs = resolveSafeWorkspacePath(String(req.query.path || ''));
+    if (!abs || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
+      return res.status(400).json({ ok: false, error: 'Chemin de fichier invalide ou interdit.' });
+    }
+    return res.json({
+      ok: true,
+      path: path.relative(ROOT_DIR, abs).replace(/\\/g, '/'),
+      content: fs.readFileSync(abs, 'utf-8'),
+    });
+  });
+
+  app.post('/api/agent-bridge/patch', (req, res) => {
+    if (!isBridgeAuthorized(req)) {
+      return res.status(403).json({ ok: false, error: 'Pont agent réservé à localhost ou jeton COPERNIC_BRIDGE_TOKEN.' });
+    }
+    const { path: relPath, content, backup = true } = req.body || {};
+    const abs = resolveSafeWorkspacePath(String(relPath || ''));
+    if (!abs || typeof content !== 'string') {
+      return res.status(400).json({ ok: false, error: 'Chemin autorisé et contenu texte requis.' });
+    }
+    try {
+      if (backup && fs.existsSync(abs)) {
+        const backupDir = path.join(DATA_DIR, 'backups');
+        fs.mkdirSync(backupDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const safeTag = path.relative(ROOT_DIR, abs).replace(/[\\/]/g, '__');
+        fs.copyFileSync(abs, path.join(backupDir, `${stamp}-${safeTag}.bak`));
+      }
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content, 'utf-8');
+      return res.json({
+        ok: true,
+        path: path.relative(ROOT_DIR, abs).replace(/\\/g, '/'),
+        bytes: content.length,
+        backedUp: Boolean(backup),
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: (err as Error).message });
+    }
   });
 
   // Never let unknown /api routes fall through to HTML SPA fallback

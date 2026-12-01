@@ -1,8 +1,22 @@
+import {
+  AccentMode,
+  convertWordToRegexPattern,
+  DEFAULT_PHONETIC_DATABASE,
+  PhoneticEntry,
+  prepareSpeechText,
+  selectVoiceWithAccent,
+  SpeechPrepOptions,
+} from './phoneticPronunciation';
+
+export { convertWordToRegexPattern, DEFAULT_PHONETIC_DATABASE };
+export type { AccentMode, PhoneticEntry, SpeechPrepOptions };
 export type OrbState = 'idle' | 'listening' | 'thinking' | 'speaking' | 'call';
 export type OrbPaletteMode = 'spectral' | 'monochrome';
 export type ProviderId = 'google' | 'openai' | 'anthropic' | 'openrouter' | 'opencode';
 
 export type GeminiPrebuiltVoice = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr' | 'Orus';
+
+export type VoiceReplyMode = 'always_audio' | 'auto' | 'text_only';
 
 export interface CopernicPreferences {
   userTitle: string;
@@ -11,21 +25,29 @@ export interface CopernicPreferences {
   voiceName: string;
   prebuiltVoice: GeminiPrebuiltVoice;
   importedVoiceId: string;
+  accentMode: AccentMode;
   voiceRate: number;
   voicePitch: number;
   wakeWordEnabled: boolean;
+  voiceEnabled: boolean;
+  voiceMode: VoiceReplyMode;
+  showTelemetry: boolean;
 }
 
 export const DEFAULT_PREFERENCES: CopernicPreferences = {
   userTitle: 'Patron',
   language: 'fr-FR',
-  wakeGreeting: 'Welcome Sir',
+  wakeGreeting: '',
   voiceName: '',
   prebuiltVoice: 'Charon',
   importedVoiceId: '',
+  accentMode: 'english',
   voiceRate: 0.90,
   voicePitch: 0.85,
   wakeWordEnabled: false,
+  voiceEnabled: true,
+  voiceMode: 'always_audio',
+  showTelemetry: true,
 };
 
 export interface ImportedVoiceProfile {
@@ -483,48 +505,20 @@ export const EN_NON_LITERAL_WORDS_LEXICON: Array<[RegExp, string]> = [
   [/°C\b/g, ' degrees Celsius'],
 ];
 
-export function normalizeTextForSpeech(rawText: string, lang = 'fr-FR'): string {
-  let clean = rawText
-    .replace(/```[\s\S]*?```/g, lang.toLowerCase().startsWith('en') ? ' code block ' : ' bloc de code ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/[→↔]/g, lang.toLowerCase().startsWith('en') ? ' to ' : ' vers ')
-    .replace(/[*_~#>|]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  if (lang.toLowerCase().startsWith('fr')) {
-    for (const [pattern, replacement] of FR_TECHNICAL_PRONUNCIATION_LEXICON) {
-      clean = clean.replace(pattern, replacement);
-    }
-    for (const [pattern, replacement] of FR_NON_LITERAL_WORDS_LEXICON) {
-      clean = clean.replace(pattern, replacement);
-    }
-  } else if (lang.toLowerCase().startsWith('en')) {
-    for (const [pattern, replacement] of EN_NON_LITERAL_WORDS_LEXICON) {
-      clean = clean.replace(pattern, replacement);
-    }
-  }
-  return clean.replace(/\s+/g, ' ').trim();
+export function normalizeTextForSpeech(
+  rawText: string,
+  lang = 'fr-FR',
+  options?: SpeechPrepOptions,
+): string {
+  return prepareSpeechText(rawText, lang, options);
 }
 
 export function selectBestMaleVoice(
   voices: SpeechSynthesisVoice[],
   targetLang: string,
+  accentMode: AccentMode = 'english',
 ): SpeechSynthesisVoice | undefined {
-  if (!voices.length) return undefined;
-  const langPrefix = targetLang.split('-')[0].toLowerCase();
-  const langMatches = voices.filter((v) => v.lang.toLowerCase().startsWith(langPrefix));
-  const pool = langMatches.length > 0 ? langMatches : voices;
-
-  const maleHints = /(thomas|paul|henri|daniel|david|mark|george|claude|antoine|nicolas|lucas|male|homme)/i;
-  const femaleHints = /(hortense|julie|am[eé]lie|denise|audrey|celine|c[eé]line|marie|zira|samantha|victoria|female|femme)/i;
-
-  return (
-    pool.find((v) => maleHints.test(v.name) && !femaleHints.test(v.name)) ||
-    pool.find((v) => !femaleHints.test(v.name)) ||
-    pool[0]
-  );
+  return selectVoiceWithAccent(voices, targetLang, accentMode);
 }
 
 export interface TelemetryAlertInput {
@@ -577,7 +571,12 @@ export function buildPersonalizedSystemPrompt(
   memories: ImportedMemoryProfile[] = [],
   skills: CopernicSkill[] = [],
   mcps: McpServerConfig[] = [],
-  telemetryAlerts: string[] = [],
+  _telemetryAlerts: string[] = [],
+  extraContext?: {
+    webSearchContext?: string;
+    recentConversationContext?: string;
+    deviceCapabilitiesContext?: string;
+  },
 ): string {
   const title = (prefs?.userTitle || 'Patron').trim();
   const langMap: Record<string, string> = {
@@ -588,7 +587,7 @@ export function buildPersonalizedSystemPrompt(
   };
   const langLabel = langMap[prefs?.language || 'fr-FR'] || 'français';
 
-  let out = `${basePrompt}\n\nConsignes utilisateur : Adresse-toi à l'utilisateur en l'appelant "${title}". Réponds toujours en ${langLabel}, avec un ton posé, clair et naturel pour la synthèse vocale.\nRègle absolue : Copernic ne prend jamais l'initiative de parler, d'alerter ou de commenter l'état matériel (CPU, RAM, etc.) de son propre chef. Il ne parle et ne répond qu'exclusivement lorsqu'il est sollicité ou interrogé par ${title}.`;
+  let out = `${basePrompt}\n\nConsignes utilisateur : Adresse-toi à l'utilisateur en l'appelant "${title}". Réponds toujours en ${langLabel}, de manière directe, vive et synthétique (2 à 4 phrases sauf demande explicite de détails), avec un ton posé et naturel pour la lecture vocale.\nRègle absolue : Copernic ne prend jamais l'initiative de parler, d'alerter ou de commenter l'état matériel (CPU, RAM, etc.) de son propre chef. Il ne parle et ne répond qu'exclusivement lorsqu'il est sollicité ou interrogé par ${title}.`;
 
   if (memories.length > 0) {
     const memText = memories
@@ -596,6 +595,10 @@ export function buildPersonalizedSystemPrompt(
       .map((m) => `- [${m.sourceName}] ${m.summary}`)
       .join('\n');
     out += `\n\nMémoire personnelle issue des discussions précédentes de ${title} :\n${memText}`;
+  }
+
+  if (extraContext?.recentConversationContext) {
+    out += `\n\nMémoire récente de vos échanges avec Copernic :\n${extraContext.recentConversationContext}`;
   }
 
   const activeSkills = skills.filter((s) => s.enabled);
@@ -606,6 +609,14 @@ export function buildPersonalizedSystemPrompt(
   const activeMcps = mcps.filter((m) => m.enabled);
   if (activeMcps.length > 0) {
     out += `\n\nServeurs MCP connectés : ${activeMcps.map((m) => `${m.name} (${m.transport})`).join(', ')}.`;
+  }
+
+  if (extraContext?.webSearchContext) {
+    out += `\n\n[ACCÈS WEB EN DIRECT ACTIVÉ] Le serveur Copernic vient de récupérer pour toi ces résultats Internet en temps réel. Tu DOIS répondre en te basant sur ces informations et citer les sources pertinentes, sans jamais affirmer que tu n'as pas accès à Internet :\n${extraContext.webSearchContext}`;
+  }
+
+  if (extraContext?.deviceCapabilitiesContext) {
+    out += `\n\nCapacités système et actions exécutées :\n${extraContext.deviceCapabilitiesContext}`;
   }
 
   return out;

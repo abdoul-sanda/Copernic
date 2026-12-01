@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "instructions": [
+    "AGENTS.md",
+    "copernic.manifest.json"
+  ],
+  "mcp": {},
+  "agent": {
+    "copernic-architect": {
+      "description": "Agent spécialisé pour modifier et étendre Copernic AI (HUD React, server.ts, backend Python, agents .md/.json, Electron Windows).",
+      "mode": "primary",
+      "prompt": "Lis AGENTS.md et copernic.manifest.json avant toute modification. Préserve l'interdiction des alertes CPU proactives, la bibliothèque phonétique/accent anglais dans phoneticPronunciation.ts et les tests unitaires."
+    }
+  }
+}

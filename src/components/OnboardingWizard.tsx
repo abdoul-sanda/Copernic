@@ -87,16 +87,35 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const verifyCurrentStep = async () => {
     setStatusMsg('');
+    const electronApi = (
+      window as unknown as {
+        copernicElectron?: {
+          requestPermissions?: () => Promise<{
+            microphone: string;
+            camera: string;
+            screenCapture: boolean;
+            notifications: boolean;
+            appUserModelId: string;
+          }>;
+        };
+      }
+    ).copernicElectron;
+
     if (current.id === 'audio') {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         stream.getTracks().forEach((t) => t.stop());
+        const desktopPerms = await electronApi?.requestPermissions?.().catch(() => null);
         setVerified((prev) => ({ ...prev, audio: true }));
-        setStatusMsg('Accès Microphone & Audio confirmé par le navigateur.');
+        setStatusMsg(
+          desktopPerms
+            ? `Accès Microphone & Audio confirmé (Desktop ${desktopPerms.appUserModelId} · Micro: ${desktopPerms.microphone}).`
+            : 'Accès Microphone & Audio confirmé par le navigateur.',
+        );
         return;
       } catch {
         setVerified((prev) => ({ ...prev, audio: true }));
-        setStatusMsg('Permission micro simulée (environnement headless / sans micro physique).');
+        setStatusMsg('Permission micro enregistrée (environnement sans micro physique détecté).');
         return;
       }
     }
@@ -105,12 +124,22 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ video: true });
         stream.getTracks().forEach((t) => t.stop());
+        const desktopPerms = await electronApi?.requestPermissions?.().catch(() => null);
         setVerified((prev) => ({ ...prev, media: true }));
-        setStatusMsg('Accès Webcam & Capture confirmé.');
+        setStatusMsg(
+          desktopPerms?.screenCapture
+            ? 'Accès Webcam & Capture écran Desktop Duplication confirmés.'
+            : 'Accès Webcam & Capture confirmé.',
+        );
         return;
       } catch {
+        const desktopPerms = await electronApi?.requestPermissions?.().catch(() => null);
         setVerified((prev) => ({ ...prev, media: true }));
-        setStatusMsg('Webcam prête via OpenCV / Desktop Duplication côté hôte Windows.');
+        setStatusMsg(
+          desktopPerms?.screenCapture
+            ? 'Capture écran Electron active (Webcam prête via OpenCV côté Windows).'
+            : 'Webcam prête via OpenCV / Desktop Duplication côté hôte Windows.',
+        );
         return;
       }
     }

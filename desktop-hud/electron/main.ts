@@ -1,12 +1,38 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, session, systemPreferences } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  desktopCapturer,
+  globalShortcut,
+  ipcMain,
+  session,
+  shell,
+  systemPreferences,
+} from 'electron';
 import { spawn, type ChildProcess } from 'child_process';
 import fs from 'fs';
 import net from 'net';
 import path from 'path';
 
+const APP_USER_MODEL_ID = 'ai.copernic.desktop.hud';
+
 let mainWindow: BrowserWindow | null = null;
 let embeddedServerProcess: ChildProcess | null = null;
 let pythonBackendProcess: ChildProcess | null = null;
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId(APP_USER_MODEL_ID);
+}
+
+function resolveAppIconPath(): string | undefined {
+  const candidates = [
+    path.join(process.resourcesPath || '', 'assets', 'icon.png'),
+    path.join(process.resourcesPath || '', 'assets', 'icon.ico'),
+    path.resolve(__dirname, 'assets', 'icon.png'),
+    path.resolve(__dirname, '../assets/icon.png'),
+    path.resolve(__dirname, '../assets/icon.ico'),
+  ];
+  return candidates.find((p) => p && fs.existsSync(p));
+}
 
 function findFreePort(preferred = 3456): Promise<number> {
   return new Promise((resolve) => {
@@ -116,23 +142,46 @@ async function startEmbeddedCopernicServer(): Promise<string> {
   return serverUrl;
 }
 
-function configureMediaPermissions() {
+function configureDesktopPermissions() {
   const allowedPermissions = new Set([
     'media',
     'mediaKeySystem',
+    'display-capture',
     'notifications',
     'fullscreen',
+    'clipboard-read',
     'clipboard-sanitized-write',
+    'accessibility-events',
+    'pointerLock',
+    'geolocation',
   ]);
+
   session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
     return allowedPermissions.has(permission);
   });
+
   session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
     callback(allowedPermissions.has(permission));
+  });
+
+  // Enable real desktop/screen capture for Copernic vision and recording inside Windows .exe
+  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+    try {
+      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+      if (sources.length > 0) {
+        callback({ video: sources[0], audio: 'loopback' });
+      } else {
+        callback({});
+      }
+    } catch {
+      callback({});
+    }
   });
 }
 
 async function createHudWindow() {
+  const iconPath = resolveAppIconPath();
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -142,10 +191,12 @@ async function createHudWindow() {
     frame: false,
     backgroundColor: '#000000',
     title: 'Copernic AI HUD',
+    icon: iconPath,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: false,
     },
   });
 
@@ -169,7 +220,7 @@ async function createHudWindow() {
 }
 
 app.whenReady().then(async () => {
-  configureMediaPermissions();
+  configureDesktopPermissions();
   await createHudWindow();
 
   globalShortcut.register('Control+Space', () => {
@@ -199,6 +250,54 @@ app.whenReady().then(async () => {
     const mic = systemPreferences.getMediaAccessStatus('microphone');
     const cam = systemPreferences.getMediaAccessStatus('camera');
     return { microphone: mic, camera: cam };
+  });
+
+  ipcMain.handle('copernic:request-permissions', async () => {
+    let mic = systemPreferences.getMediaAccessStatus('microphone');
+    let cam = systemPreferences.getMediaAccessStatus('camera');
+    if (process.platform === 'darwin') {
+      if (mic !== 'granted') {
+        const ok = await systemPreferences.askForMediaAccess('microphone');
+        mic = ok ? 'granted' : 'denied';
+      }
+      if (cam !== 'granted') {
+        const ok = await systemPreferences.askForMediaAccess('camera');
+        cam = ok ? 'granted' : 'denied';
+      }
+    }
+    let screenAccess = false;
+    try {
+      const sources = await desktopCapturer.getSources({ types: ['screen'] });
+      screenAccess = sources.length > 0;
+    } catch {
+      screenAccess = false;
+    }
+    return {
+      microphone: mic,
+      camera: cam,
+      screenCapture: screenAccess,
+      notifications: true,
+      appUserModelId: APP_USER_MODEL_ID,
+    };
+  });
+
+  ipcMain.handle('copernic:open-external', async (_evt, targetUrl: string) => {
+    if (typeof targetUrl === 'string' && /^https?:\/\//i.test(targetUrl)) {
+      await shell.openExternal(targetUrl);
+      return true;
+    }
+    return false;
+  });
+
+  ipcMain.handle('copernic:get-app-info', () => {
+    return {
+      platform: process.platform,
+      arch: process.arch,
+      appVersion: app.getVersion(),
+      userDataPath: app.getPath('userData'),
+      isPackaged: app.isPackaged,
+      appUserModelId: APP_USER_MODEL_ID,
+    };
   });
 
   ipcMain.handle('copernic:window-action', (_evt, action: 'minimize' | 'maximize' | 'fullscreen' | 'close') => {

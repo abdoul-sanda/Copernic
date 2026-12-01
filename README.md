@@ -41,13 +41,15 @@ Pour exécuter le projet en mode développement ou modifier le code source :
 copernic-ai/
 ├── src/                        # Interface HUD 3D complète (React 19, TypeScript, Three.js, TailwindCSS)
 ├── server.ts                   # Serveur API unifié (Chat Multi-API, STT /api/stt, TTS /api/tts, Télémétrie, Agents, QR)
-├── desktop-hud/                # Application Desktop Windows 64 bits (Electron + build autonome)
-│   ├── build-desktop.mjs       # Build complet : HUD Vite + bundle server.cjs + Electron main/preload
-│   ├── electron/main.ts        # Fenêtre HUD, permissions Micro/Caméra, serveur embarqué & raccourci Ctrl+Espace
+├── desktop-hud/                # Application Desktop Windows 64 bits (Electron + build autonome + icône)
+│   ├── assets/icon.ico         # Icône officielle Copernic AI (.ico multi-résolution & .png)
+│   ├── generate-icons.mjs      # Générateur automatique des icônes desktop & favicon
+│   ├── build-desktop.mjs       # Build complet : icônes + HUD Vite + server.cjs + Electron main/preload
+│   ├── electron/main.ts        # Fenêtre HUD, permissions Micro/Caméra/Écran, AppUserModelId, Ctrl+Espace
 │   └── electron-builder.json   # Configuration installateur NSIS (.exe) & portable x64
 ├── backend/                    # Cerveau Python Windows (FastAPI :8765, psutil/WMI/GPUtil, SAPI5, Whisper, WebRTC, RFCOMM)
 │   ├── main.py                 # API REST, WebSocket /ws, STT/TTS local & serveur QR
-│   ├── voice_engine.py         # Synthèse Windows SAPI5 + lexique phonétique + transcription faster-whisper
+│   ├── voice_engine.py         # Synthèse Windows SAPI5 + num2words + accent anglais en français + faster-whisper
 │   ├── llm_router.py           # Routeur OpenAI, Anthropic, Gemini, OpenRouter, OpenCode CLI
 │   ├── os_control.py           # PowerShell, fichiers, processus, pyautogui, webcam OpenCV, écran MP4
 │   ├── telemetry.py            # Télémétrie matérielle temps réel (CPU, RAM, GPU, batterie, disques)
@@ -55,6 +57,8 @@ copernic-ai/
 │   └── bluetooth_rfcomm.py     # Canal Bluetooth RFCOMM de secours hors Wi-Fi
 ├── android-app/                # Application compagnon Android (.apk) + script build-apk.ps1
 ├── agents/                     # Sous-agents modulaires (.md YAML frontmatter & .json)
+├── AGENTS.md                   # Instructions structurées pour agents IA / bots (OpenCode, Claude Code, etc.)
+├── copernic.manifest.json      # Manifeste machine + API Agent Bridge (/api/agent-bridge/*)
 ├── .github/workflows/          # Compilation CI/CD automatique de l'installateur Windows .exe
 ├── creer-installateur-exe.bat  # Compilation locale 1-clic de l'installateur Windows
 ├── start-copernic.bat          # Lancement rapide quotidien (Backend Python + Serveur HUD + Electron)
@@ -63,25 +67,24 @@ copernic-ai/
 
 ---
 
-## 4. Configuration des Clés API & Interaction Vocale
+## 4. Configuration des Clés API, Voix & Évolutivité Agents/Bots
 
 ### Configurer vos clés API
-1. **Directement dans l'application :** Cliquez sur l'icône **⚙️ (Paramètres) → API & Modèles**, collez votre clé `GEMINI_API_KEY` (ou OpenAI, Anthropic, OpenRouter) et cliquez sur **Enregistrer les clés**.
-   - Les clés sont sauvegardées immédiatement dans votre session et persistées sur votre disque (`backend/data/api_keys.json`).
+1. **Directement dans l'application :** Cliquez sur l'icône **⚙️ (Paramètres) → API & Modèles**, collez votre clé `GEMINI_API_KEY` (format `AIzaSy...`), `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` ou `OPENCODE_API_KEY`, puis cliquez sur **Enregistrer les clés API**.
+   - Les clés sont nettoyées (espaces/guillemets retirés), sauvegardées immédiatement dans votre session, persistées dans `backend/data/api_keys.json` et synchronisées dans `.env`, avec **bascule automatique (failover)** entre fournisseurs.
 2. **Ou via le fichier `.env` :** À la racine du projet ou dans votre dossier utilisateur :
    ```env
-   GEMINI_API_KEY="votre_cle_gemini"
+   GEMINI_API_KEY="AIzaSy..."
+   OPENROUTER_API_KEY="sk-or-v1-..."
    ```
 
-### Fonctionnement de l'Écoute et de l'Exécution d'Actions
+### Voix avec Accent Anglais, Diction & Actions Système
+- **Accent Anglais en Français & Diction avancée :** Par défaut, Copernic parle français avec un **accent anglais britannique posé** (style *Charon* / gentleman) et utilise `src/utils/phoneticPronunciation.ts` ainsi que `num2words` côté Python pour prononcer clairement les chiffres, unités (`°C`, `%`, `Go`), sigles (`WebRTC`, `OpenCode`, `GitHub`) et mots irréguliers.
 - **Écoute vocale bidirectionnelle :** Cliquez sur le microphone (ou faites `Ctrl + Espace`). Copernic prononce sa formule d'accueil sans entendre son propre écho, puis écoute votre voix en temps réel.
-- **Réponse & Exécution instantanées :** Grâce au modèle ultra-rapide `gemini-3.1-flash-lite`, Copernic vous répond en ~150 ms avec sa voix posée masculine `Charon` ou votre voix personnalisée importée.
-- **Actions réelles sur votre système :**
+- **Actions réelles & Modifiable par d'autres Agents IA :**
   - **OpenCode CLI :** Tapez ou dites `/opencode <tâche>` pour analyser et exécuter des opérations sur vos dépôts.
-  - **Commandes Windows & UAC :** Lancement de logiciels, manipulation de fichiers, diagnostics PowerShell.
-  - **Automatisations :** Déclenchement d'actions automatiques selon la charge CPU ou des horaires planifiés (*Paramètres → Automatisations*).
-  - **Télémétrie silencieuse :** Copernic ne parle de la télémétrie que si vous lui demandez expressément (*« quel est l'état du CPU ? »*).
-- **Résilience totale :** Si le serveur d'arrière-plan est en cours de redémarrage ou si aucune clé n'est encore saisie, Copernic vous accueille chaleureusement à l'oral pour vous guider sans jamais afficher de message d'erreur brut.
+  - **Pont Agent & Bots (`AGENTS.md` + `/api/agent-bridge/*`) :** Les bots et agents externes (OpenCode, Claude Code, Cursor) peuvent inspecter `copernic.manifest.json` et patcher les modules autorisés avec sauvegarde automatique `.bak`.
+  - **Télémétrie strictement sur demande :** Copernic ne déclenche **aucune** alerte CPU/température spontanée et ne commente l'état matériel que si vous l'interrogez expressément.
 
 ---
 

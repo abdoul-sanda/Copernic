@@ -1,0 +1,52 @@
+{
+  "name": "copernic-ai",
+  "version": "1.2.0",
+  "description": "Local modular personal AI assistant for Windows 10/11 with 3D WebGL HUD, multi-provider LLM failover, English-accent French neural & SAPI5 voice, and Electron NSIS .exe installer.",
+  "agentModifiable": true,
+  "bridgeEndpoints": {
+    "manifest": "GET /api/agent-bridge/manifest",
+    "readFile": "GET /api/agent-bridge/file?path=<relativePath>",
+    "patchFile": "POST /api/agent-bridge/patch"
+  },
+  "invariants": {
+    "noProactiveHardwareAlerts": true,
+    "defaultAccentMode": "english",
+    "defaultPrebuiltVoice": "Charon",
+    "multiProviderFailoverOrder": ["google", "openrouter", "openai", "anthropic", "opencode"]
+  },
+  "modules": {
+    "frontend": [
+      "src/App.tsx",
+      "src/components/CopernicOrb.tsx",
+      "src/components/ControlCenterModal.tsx",
+      "src/components/HudWidgets.tsx",
+      "src/components/OnboardingWizard.tsx",
+      "src/components/QrPairingModal.tsx"
+    ],
+    "voiceAndDiction": [
+      "src/utils/phoneticPronunciation.ts",
+      "src/utils/copernicEngine.ts",
+      "backend/voice_engine.py"
+    ],
+    "backend": [
+      "server.ts",
+      "backend/main.py",
+      "backend/windows_system.py"
+    ],
+    "desktopInstaller": [
+      "desktop-hud/generate-icons.mjs",
+      "desktop-hud/electron/main.ts",
+      "desktop-hud/electron/preload.ts",
+      "desktop-hud/electron-builder.json",
+      "desktop-hud/build-desktop.mjs",
+      "creer-installateur-exe.bat",
+      ".github/workflows/build-windows.yml"
+    ],
+    "agentsDirectory": "agents/"
+  },
+  "verificationCommands": [
+    "npx --yes tsx --test src/utils/copernicEngine.test.ts",
+    "npm run lint",
+    "npm run build"
+  ]
+}

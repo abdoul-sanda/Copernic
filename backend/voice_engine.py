@@ -10,8 +10,10 @@ from typing import Any, Callable, Dict, List, Optional
 import numpy as np
 import pyttsx3
 
-VOICES_DIR = Path(__file__).resolve().parent / "data" / "voices"
+DATA_DIR = Path(__file__).resolve().parent / "data"
+VOICES_DIR = DATA_DIR / "voices"
 VOICES_INDEX = VOICES_DIR / "voices.json"
+PHONETIC_LEXICON_FILE = DATA_DIR / "phonetic_lexicon.json"
 
 FR_TECHNICAL_LEXICON = [
     (re.compile(r"\bopencode\b", re.IGNORECASE), "Opène Code"),
@@ -206,17 +208,69 @@ FR_NON_LITERAL_LEXICON = [
 ]
 
 
-def normalize_text_for_speech_fr(raw_text: str) -> str:
+try:
+    from num2words import num2words as _num2words
+except Exception:
+    _num2words = None
+
+
+def _verbalize_numbers_fr(text: str) -> str:
+    if _num2words is None:
+        return text
+
+    def _replace_num(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        try:
+            val = float(raw.replace(",", ".")) if ("," in raw or "." in raw) else int(raw)
+            return _num2words(val, lang="fr")
+        except Exception:
+            return raw
+
+    return re.sub(r"\b\d+(?:[.,]\d+)?\b", _replace_num, text)
+
+
+def _load_dynamic_phonetic_entries() -> List[Dict[str, Any]]:
+    if not PHONETIC_LEXICON_FILE.exists():
+        return []
+    try:
+        parsed = json.loads(PHONETIC_LEXICON_FILE.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def normalize_text_for_speech_fr(raw_text: str, use_english_phonetics: bool = False) -> str:
     clean = re.sub(r"```[\s\S]*?```", " bloc de code ", raw_text)
     clean = re.sub(r"`([^`]+)`", r"\1", clean)
     clean = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", clean)
+    clean = re.sub(r"https?://[^\s]+", "lien", clean)
     clean = clean.replace("→", " vers ").replace("↔", " et ")
     clean = re.sub(r"[*_~#>|]+", " ", clean)
     clean = re.sub(r"\s+", " ", clean).strip()
-    for pattern, repl in FR_TECHNICAL_LEXICON:
-        clean = pattern.sub(repl, clean)
-    for pattern, repl in FR_NON_LITERAL_LEXICON:
-        clean = pattern.sub(repl, clean)
+    clean = re.sub(r"\b([01]?\d|2[0-3])[:h]([0-5]\d)\b", lambda m: f"{m.group(1)} heures {'' if m.group(2) == '00' else m.group(2)}", clean)
+    clean = re.sub(r"\bv(\d+)\.(\d+)(?:\.(\d+))?\b", lambda m: f"version {m.group(1)} point {m.group(2)}" + (f" point {m.group(3)}" if m.group(3) else ""), clean, flags=re.IGNORECASE)
+
+    dynamic_entries = _load_dynamic_phonetic_entries()
+    if dynamic_entries:
+        # Apply custom entries first, then curated entries from JSON database
+        ordered = [e for e in dynamic_entries if e.get("enabled", True) and e.get("category") == "custom"] + [
+            e for e in dynamic_entries if e.get("enabled", True) and e.get("category") != "custom"
+        ]
+        for entry in ordered:
+            pat = entry.get("pattern")
+            repl = entry.get("phoneticEn") if use_english_phonetics else entry.get("phoneticFr")
+            if pat and repl:
+                try:
+                    clean = re.sub(pat, str(repl), clean, flags=re.IGNORECASE)
+                except Exception:
+                    pass
+    else:
+        for pattern, repl in FR_TECHNICAL_LEXICON:
+            clean = pattern.sub(repl, clean)
+        for pattern, repl in FR_NON_LITERAL_LEXICON:
+            clean = pattern.sub(repl, clean)
+
+    clean = _verbalize_numbers_fr(clean)
     return re.sub(r"\s+", " ", clean).strip()
 
 
@@ -227,6 +281,7 @@ class VoiceEngine:
         self.rate = 148
         self.volume = 1.0
         self.voice_id: Optional[str] = None
+        self.english_accent: bool = True
         self.imported_voice_path: Optional[str] = None
         VOICES_DIR.mkdir(parents=True, exist_ok=True)
         self._tts_queue: queue.Queue[str] = queue.Queue()
@@ -284,10 +339,11 @@ class VoiceEngine:
         except Exception:
             return []
 
-    def configure(self, voice_id: Optional[str] = None, rate: int = 148, volume: float = 1.0) -> None:
+    def configure(self, voice_id: Optional[str] = None, rate: int = 148, volume: float = 1.0, english_accent: bool = True) -> None:
         self.voice_id = voice_id
         self.rate = max(90, min(240, int(rate)))
         self.volume = max(0.0, min(1.0, float(volume)))
+        self.english_accent = english_accent
 
     def speak(self, text: str) -> None:
         if text.strip():
@@ -296,10 +352,20 @@ class VoiceEngine:
     def _pick_calm_male_voice(self, engine: Any) -> Optional[str]:
         try:
             voices = engine.getProperty("voices") or []
-            fr_voices = [v for v in voices if "fr" in (getattr(v, "id", "") + " " + getattr(v, "name", "")).lower() or "french" in getattr(v, "name", "").lower()]
-            pool = fr_voices or voices
-            male_hints = ("paul", "thomas", "henri", "daniel", "david", "claude", "male")
-            female_hints = ("hortense", "julie", "amelie", "denise", "zira", "female")
+            en_voices = [
+                v
+                for v in voices
+                if any(tok in (getattr(v, "id", "") + " " + getattr(v, "name", "")).lower() for tok in ("en-gb", "en_gb", "en-us", "en_us", "english", "george", "daniel", "david", "ryan"))
+            ]
+            fr_voices = [
+                v
+                for v in voices
+                if "fr" in (getattr(v, "id", "") + " " + getattr(v, "name", "")).lower()
+                or "french" in getattr(v, "name", "").lower()
+            ]
+            pool = (en_voices or fr_voices or voices) if self.english_accent else (fr_voices or voices)
+            male_hints = ("george", "daniel", "ryan", "paul", "thomas", "henri", "david", "claude", "male")
+            female_hints = ("hortense", "julie", "amelie", "denise", "zira", "hazel", "susan", "female")
             for v in pool:
                 name_l = getattr(v, "name", "").lower()
                 if any(h in name_l for h in male_hints) and not any(f in name_l for f in female_hints):
