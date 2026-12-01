@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { EyeOff, Maximize2, Mic, MicOff, Sparkles } from 'lucide-react';
 import { OrbState } from '../utils/copernicEngine';
+import { CopernicOrb } from './CopernicOrb';
 
 interface MiniCompanionProps {
   orbState: OrbState;
@@ -28,7 +29,7 @@ export const MiniCompanionWidget: React.FC<MiniCompanionProps> = ({
           onClick={() => setMinimized(false)}
           className="text-xs font-semibold text-white hover:text-cyan-300"
         >
-          Copernic Mini
+          Leonardo Mini
         </button>
       </div>
     );
@@ -39,7 +40,7 @@ export const MiniCompanionWidget: React.FC<MiniCompanionProps> = ({
       <div className="flex items-center justify-between w-full gap-3 px-1">
         <div className="flex items-center gap-1.5">
           <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
-          <span className="font-display text-xs font-semibold text-white">Copernic Compagnon</span>
+          <span className="font-display text-xs font-semibold text-white">Leonardo Compagnon</span>
         </div>
         <div className="flex items-center gap-1">
           <button
@@ -61,9 +62,14 @@ export const MiniCompanionWidget: React.FC<MiniCompanionProps> = ({
         </div>
       </div>
 
-      <div className="relative flex h-24 w-24 items-center justify-center rounded-full bg-gradient-to-br from-cyan-500/20 via-black to-violet-600/20 border border-cyan-400/30">
-        <div className="absolute inset-2 rounded-full border border-cyan-400/30 animate-spin" style={{ animationDuration: '8s' }} />
-        <div className="h-10 w-10 rounded-full bg-gradient-to-r from-cyan-400 to-violet-500 shadow-[0_0_20px_rgba(0,240,255,0.8)] animate-pulse" />
+      {/* Mini 3D Orbe with exact same particle/wave WebGL shaders */}
+      <div className="relative flex h-28 w-28 items-center justify-center rounded-full overflow-hidden border border-cyan-400/50 shadow-[0_0_25px_rgba(0,240,255,0.3)] bg-black">
+        <CopernicOrb
+          orbState={orbState}
+          audioLevel={micActive ? 0.65 : 0.15}
+          paletteMode="spectral"
+          className="absolute inset-0 z-0 h-full w-full select-none"
+        />
       </div>
 
       <div className="flex items-center gap-2 w-full">

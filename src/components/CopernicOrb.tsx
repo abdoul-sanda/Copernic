@@ -6,6 +6,7 @@ interface CopernicOrbProps {
   orbState: OrbState;
   audioLevel: number;
   paletteMode: OrbPaletteMode;
+  className?: string;
 }
 
 const VERTEX_SHADER = /* glsl */ `
@@ -114,7 +115,7 @@ const FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
-export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, paletteMode }) => {
+export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, paletteMode, className }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const stateRef = useRef({ orbState, audioLevel, paletteMode });
 
@@ -400,8 +401,8 @@ export const CopernicOrb: React.FC<CopernicOrbProps> = ({ orbState, audioLevel, 
   return (
     <div
       ref={mountRef}
-      className="fixed inset-0 z-0 bg-black select-none"
-      aria-label="Orbe vocal 3D Copernic"
+      className={className || "fixed inset-0 z-0 bg-black select-none"}
+      aria-label="Orbe vocal 3D Leonardo"
     />
   );
 };

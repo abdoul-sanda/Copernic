@@ -1,5 +1,5 @@
 {
-  "name": "Copernic AI — Desktop HUD & Multi-Agent System",
+  "name": "Leonardo AI — Desktop HUD & Multi-Agent System",
   "description": "Assistant IA personnel local pour Windows avec orbe vocal 3D WebGL, contrôle matériel bas niveau, routeur Multi-API & OpenCode, agents modulaires et compagnon Android Wi-Fi/Bluetooth.",
   "requestFramePermissions": [
     "microphone",

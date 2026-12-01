@@ -163,7 +163,7 @@ export const HudWidgets: React.FC<HudWidgetsProps> = ({
         >
           <div className="flex items-baseline gap-2.5">
             <h1 className="font-display text-lg font-semibold tracking-wider text-white uppercase">
-              Copernic
+              Leonardo
             </h1>
             <span className="text-xs text-slate-500">·</span>
             <span className="text-xs font-medium text-cyan-300">{STATE_LABELS[orbState]}</span>

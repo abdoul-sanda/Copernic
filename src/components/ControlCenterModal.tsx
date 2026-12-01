@@ -568,7 +568,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Paramètres Copernic"
+      aria-label="Paramètres Leonardo"
       className="fixed inset-0 z-40 flex items-center justify-center bg-black/85 p-3 sm:p-6"
     >
       <div className="flex h-[min(90vh,860px)] w-full max-w-6xl flex-col rounded-2xl border border-white/15 bg-[#07090e] text-white shadow-2xl overflow-hidden">
@@ -576,7 +576,7 @@ export const ControlCenterModal: React.FC<ControlCenterModalProps> = ({
         <div className="flex items-center justify-between border-b border-white/10 px-6 py-4">
           <div>
             <h2 className="font-display text-lg font-semibold text-white">
-              Paramètres de Copernic
+              Paramètres de Leonardo
             </h2>
             <p className="text-xs text-slate-400">
               Identité, voix, serveurs MCP, services, plugins, skills, mémoire IA, agents et liaison téléphone Android.
