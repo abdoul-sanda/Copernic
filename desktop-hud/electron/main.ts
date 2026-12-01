@@ -13,7 +13,7 @@ import fs from 'fs';
 import net from 'net';
 import path from 'path';
 
-const APP_USER_MODEL_ID = 'ai.copernic.desktop.hud';
+const APP_USER_MODEL_ID = 'ai.leonardo.desktop.hud';
 
 let mainWindow: BrowserWindow | null = null;
 let embeddedServerProcess: ChildProcess | null = null;
@@ -190,7 +190,7 @@ async function createHudWindow() {
     fullscreen: false,
     frame: false,
     backgroundColor: '#000000',
-    title: 'Copernic AI HUD',
+    title: 'Leonardo AI HUD',
     icon: iconPath,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),

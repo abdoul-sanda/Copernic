@@ -1,10 +1,10 @@
 @echo off
-title Copernic AI - Generateur d'installateur Windows .exe
+title Leonardo AI - Generateur d'installateur Windows .exe
 color 0B
 cd /d "%~dp0"
 
 echo ======================================================================
-echo           COPERNIC AI - COMPILATION DE L'INSTALLATEUR WINDOWS .EXE
+echo           LEONARDO AI - COMPILATION DE L'INSTALLATEUR WINDOWS .EXE
 echo ======================================================================
 echo.
 
@@ -20,14 +20,14 @@ if errorlevel 1 (
 
 echo [1/4] Verification des dependances globales du projet...
 if not exist "node_modules" (
-    echo [Copernic] Installation des modules principaux...
+    echo [Leonardo] Installation des modules principaux...
     call npm install
 )
 
 echo.
 echo [2/4] Verification des dependances Electron Desktop...
 if not exist "desktop-hud\node_modules" (
-    echo [Copernic] Installation des modules desktop-hud...
+    echo [Leonardo] Installation des modules desktop-hud...
     pushd desktop-hud
     call npm install
     popd
@@ -50,8 +50,8 @@ if errorlevel 1 (
 
 echo.
 echo [4/4] Finalisation...
-set "SETUP_EXE=desktop-hud\release\Copernic AI Setup 1.0.0.exe"
-set "PORTABLE_EXE=desktop-hud\release\Copernic AI 1.0.0.exe"
+set "SETUP_EXE=desktop-hud\release\Leonardo AI Setup 1.0.0.exe"
+set "PORTABLE_EXE=desktop-hud\release\Leonardo AI 1.0.0.exe"
 
 if exist "%SETUP_EXE%" (
     color 0A
@@ -61,7 +61,7 @@ if exist "%SETUP_EXE%" (
     echo.
     echo  1. Installateur Windows officiel (Assistant d'installation classique) :
     echo     -> %SETUP_EXE%
-    echo     * Installe Copernic dans vos Applications Windows.
+    echo     * Installe Leonardo dans vos Applications Windows.
     echo     * Cree automatiquement un raccourci direct sur votre Bureau.
     echo     * Apparait dans "Parametres Windows > Applications > Applications installees"
     echo       pour une desinstallation propre en 1 clic quand vous le souhaitez.

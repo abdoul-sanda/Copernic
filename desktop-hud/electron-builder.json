@@ -1,6 +1,6 @@
 {
-  "appId": "ai.copernic.desktop.hud",
-  "productName": "Copernic AI",
+  "appId": "ai.leonardo.desktop.hud",
+  "productName": "Leonardo AI",
   "asar": false,
   "directories": {
     "output": "release"
@@ -49,8 +49,8 @@
     "allowToChangeInstallationDirectory": true,
     "createDesktopShortcut": "always",
     "createStartMenuShortcut": true,
-    "shortcutName": "Copernic AI",
-    "uninstallDisplayName": "Copernic AI",
+    "shortcutName": "Leonardo AI",
+    "uninstallDisplayName": "Leonardo AI",
     "installerIcon": "assets/icon.ico",
     "uninstallerIcon": "assets/icon.ico",
     "installerHeaderIcon": "assets/icon.ico",

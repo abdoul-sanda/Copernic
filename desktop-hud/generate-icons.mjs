@@ -229,6 +229,7 @@ const png256 = encodePngRgba(256, 256, rgba256);
 
 fs.writeFileSync(path.join(assetsDir, 'icon.png'), png256);
 fs.writeFileSync(path.join(publicDir, 'copernic-icon.png'), png256);
+fs.writeFileSync(path.join(publicDir, 'leonardo-icon.png'), png256);
 
 const icoSizes = [16, 32, 48];
 const icoEntries = icoSizes.map((size) => ({
@@ -240,4 +241,4 @@ icoEntries.push({ size: 256, data: png256 });
 const icoBuffer = buildIcoFile(icoEntries);
 fs.writeFileSync(path.join(assetsDir, 'icon.ico'), icoBuffer);
 
-console.log('[desktop-hud] Icônes officielles Copernic générées : assets/icon.png, assets/icon.ico, public/copernic-icon.png');
+console.log('[desktop-hud] Icônes officielles Leonardo générées : assets/icon.png, assets/icon.ico, public/leonardo-icon.png');

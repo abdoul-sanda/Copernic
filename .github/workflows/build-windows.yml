@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Compile Copernic AI Setup .exe (Windows x64)
+    name: Compile Leonardo AI Setup .exe (Windows x64)
     runs-on: windows-latest
 
     steps:
@@ -39,7 +39,7 @@ jobs:
       - name: Upload Windows Executable Artifacts (.exe)
         uses: actions/upload-artifact@v4
         with:
-          name: Copernic-AI-Windows-x64-Executables
+          name: Leonardo-AI-Windows-x64-Executables
           path: |
             desktop-hud/release/*.exe
             desktop-hud/release/*.blockmap
@@ -50,8 +50,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            desktop-hud/release/Copernic AI Setup 1.0.0.exe
-            desktop-hud/release/Copernic AI 1.0.0.exe
+            desktop-hud/release/Leonardo AI Setup 1.0.0.exe
+            desktop-hud/release/Leonardo AI 1.0.0.exe
           draft: false
           prerelease: false
           generate_release_notes: true

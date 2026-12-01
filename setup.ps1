@@ -9,7 +9,7 @@ $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location -Path $ProjectRoot
 
 Write-Host "=====================================================" -ForegroundColor Cyan
-Write-Host "   COPERNIC AI - Installation Automatique Windows 11 " -ForegroundColor Cyan
+Write-Host "   LEONARDO AI - Installation Automatique Windows 11 " -ForegroundColor Cyan
 Write-Host "=====================================================" -ForegroundColor Cyan
 Write-Host "Dossier projet : $ProjectRoot" -ForegroundColor DarkGray
 
@@ -156,7 +156,7 @@ Pop-Location
 Write-Host "`n[4/6] Ouverture des ports locaux dans le Pare-feu Windows (3000, 8765-8767)..." -ForegroundColor White
 $ErrorActionPreference = "Continue"
 foreach ($port in @(3000, 8765, 8766, 8767)) {
-    $ruleName = "CopernicAI_Port_$port"
+    $ruleName = "LeonardoAI_Port_$port"
     netsh advfirewall firewall delete rule name="$ruleName" 2>&1 | Out-Null
     netsh advfirewall firewall add rule name="$ruleName" dir=in action=allow protocol=TCP localport=$port | Out-Null
 }
@@ -175,10 +175,10 @@ if ($BuildApk) {
 # 8. Demarrage automatique Windows (Registre HKCU)
 if ($EnableStartup) {
     Write-Host "`n[6/6] Activation du lancement automatique au demarrage de Windows..." -ForegroundColor White
-    $batPath = (Resolve-Path (Join-Path $ProjectRoot "start-copernic.bat")).Path
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "CopernicAI" -Value "`"$batPath`""
+    $batPath = (Resolve-Path (Join-Path $ProjectRoot "start-leonardo.bat")).Path
+    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "LeonardoAI" -Value "`"$batPath`""
 } else {
     Write-Host "`n[6/6] Demarrage automatique Windows desactive (configurable dans les parametres HUD)." -ForegroundColor DarkGray
 }
 
-Write-Host "`nInstallation reussie ! Double-cliquez sur start-copernic.bat pour demarrer Copernic." -ForegroundColor Green
+Write-Host "`nInstallation reussie ! Double-cliquez sur start-leonardo.bat pour demarrer Leonardo." -ForegroundColor Green

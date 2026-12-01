@@ -2105,13 +2105,19 @@ a{display:inline-block;margin-top:16px;padding:12px 20px;background:#fff;color:#
   };
 
   app.get('/api/agent-bridge/manifest', (_req, res) => {
-    const manifestPath = path.join(ROOT_DIR, 'copernic.manifest.json');
+    const candidatePaths = [
+      path.join(ROOT_DIR, 'leonardo.manifest.json'),
+      path.join(ROOT_DIR, 'copernic.manifest.json'),
+    ];
     let manifest: Record<string, unknown> = {};
-    if (fs.existsSync(manifestPath)) {
-      try {
-        manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
-      } catch {
-        // ignore
+    for (const p of candidatePaths) {
+      if (fs.existsSync(p)) {
+        try {
+          manifest = JSON.parse(fs.readFileSync(p, 'utf-8'));
+          break;
+        } catch {
+          // ignore
+        }
       }
     }
     res.json({

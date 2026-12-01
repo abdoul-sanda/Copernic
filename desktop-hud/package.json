@@ -1,7 +1,7 @@
 {
-  "name": "copernic-desktop-hud",
+  "name": "leonardo-desktop-hud",
   "version": "1.0.0",
-  "description": "Copernic AI Windows HUD Desktop Application",
+  "description": "Leonardo AI Windows HUD Desktop Application",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
